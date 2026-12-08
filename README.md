@@ -3,7 +3,8 @@
 Rich inline Markdown rendering for the [Pi](https://pi.dev) coding-agent TUI:
 
 - **Rich prose rendering** — removes raw `###` / `####` heading hashes (renders clean visual heading hierarchy), replaces `- ` with depth-aware bullets (`•`, `◦`, `▪`) and task checkboxes (`☑`, `☐`), and highlights inline `` `code` `` spans with a subtle theme background pill.
-- **Mermaid diagram rendering** — renders ```` ```mermaid ```` and dialect fences (`flowchart`, `graph`, `sequenceDiagram`, `stateDiagram`, `stateDiagram-v2`, `classDiagram`, `erDiagram`, `pie`, `mindmap`, `timeline`, `gitGraph`, `gantt`) everywhere (top-level, inside lists/blockquotes, and inside ```` ```markdown ```` preview cards), with automatic `LR`→`TD` reflow when wide flowcharts exceed terminal width, clickable `raw`/`diagram` toggle, and `⧉ copy`.
+- **Mermaid diagram rendering** — renders ```` ```mermaid ```` and dialect fences (`flowchart`, `graph`, `sequenceDiagram`, `stateDiagram`, `stateDiagram-v2`, `classDiagram`, `erDiagram`, `pie`, `mindmap`, `timeline`, `gitGraph`, `gantt`) everywhere (top-level, inside lists/blockquotes, and inside ```` ```markdown ```` preview cards), with bidirectional `LR`↔`TD` reflow when wide flowcharts exceed terminal width, clickable `raw`/`diagram`/`image` toggle, and `⧉ copy`.
+- **Inline terminal image rendering (Kitty / iTerm2)** — on terminals supporting Kitty or iTerm2 graphics (Rex, Kitty, Ghostty, WezTerm, Warp, iTerm2), automatically upgrades complex/degraded LaTeX display formulas (via `mathjax-full`) and wide/reflowed or unrenderable Mermaid diagrams (via `beautiful-mermaid` + `@resvg/resvg-js`) into crisp, theme-matched HiDPI PNG images with disk caching and worker-thread CJK rasterization. Controlled via `/md-render images auto|always|off` (default `auto`).
 - **Enhanced LaTeX / math rendering** — renders inline `$...$` / `\(...\)` (including spaced `$ x + y $`), display `$$...$$` / `\[...\]` (including mid-paragraph multi-line blocks), and fenced ```` ```math ```` / ```` ```latex ```` / ```` ```tex ```` / ```` ```katex ```` cards with `raw`/`preview` toggle and `⧉ copy`; normalizes common LaTeX macros (`\implies`, `\iff`, `\coloneqq`, `\triangleq`, `\mathbb{E}`, `\textcolor`, `\xrightarrow`, `\tag`, `\label`, `\nonumber`, `\dcases`, `\\[4pt]`, etc.) and gracefully wraps compact Unicode math when 2D layouts exceed viewport width.
 - **GitHub callouts & inline HTML** — renders `> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]` alerts with colored left bars and semantic icons, plus `<br>`, `<sup>`, `<sub>`, and `<kbd>` inline tags.
 - **Recursive ```` ```markdown ```` preview cards** — fenced `markdown` / `md` / `gfm` / `mdx` blocks render directly as formatted Markdown inside rounded preview cards (including nested syntax-highlighted code blocks, Mermaid diagrams, math formulas, and callouts inside them), with clickable `raw`/`preview` toggle and `⧉ copy` (copies exact raw Markdown source).
@@ -40,6 +41,7 @@ Then run `/reload` inside Pi.
 | `/md-render mermaid [on\|off]` | Toggle Mermaid diagram rendering |
 | `/md-render math [on\|off]` | Toggle enhanced LaTeX / math rendering |
 | `/md-render callouts [on\|off]` | Toggle GitHub callout alerts & inline HTML tags |
+| `/md-render images [auto\|always\|off]` | Control Kitty/iTerm2 PNG rendering for complex LaTeX & Mermaid (default `auto`) |
 | `/md-render repair [on\|off]` | Toggle nested fence auto-repair |
 | `/md-render reset` | Reset settings to defaults |
 

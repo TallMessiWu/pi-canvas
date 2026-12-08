@@ -106,6 +106,21 @@ export default function piMarkdownRender(pi: ExtensionAPI): void {
 				{ value: "callouts on", label: "callouts on", description: "Render GitHub alerts and inline HTML tags" },
 				{ value: "callouts off", label: "callouts off", description: "Keep raw blockquotes and HTML tags" },
 				{
+					value: "images auto",
+					label: "images auto",
+					description: "Upgrade complex math and wide Mermaid to Kitty/iTerm2 PNGs (default)",
+				},
+				{
+					value: "images always",
+					label: "images always",
+					description: "Render all display math and Mermaid diagrams as inline PNGs",
+				},
+				{
+					value: "images off",
+					label: "images off",
+					description: "Pure Unicode/ASCII rendering only (no inline images)",
+				},
+				{
 					value: "repair on",
 					label: "repair on",
 					description: "Auto-repair mismatched nested fences",
@@ -161,6 +176,27 @@ export default function piMarkdownRender(pi: ExtensionAPI): void {
 					apply({ maxMarkdownDepth: parsed });
 					return;
 				}
+				case "images": {
+					if (!arg) {
+						const nextOrder: Record<MarkdownRenderConfig["images"], MarkdownRenderConfig["images"]> = {
+							auto: "always",
+							always: "off",
+							off: "auto",
+						};
+						apply({ images: nextOrder[config.images] });
+						return;
+					}
+					if (arg === "auto" || arg === "always" || arg === "off") {
+						apply({ images: arg });
+						return;
+					}
+					if (arg === "on") {
+						apply({ images: "auto" });
+						return;
+					}
+					ctx.ui.notify("Usage: /md-render images [auto|always|off]", "warning");
+					return;
+				}
 				case "prose":
 				case "pills":
 				case "boxes":
@@ -191,7 +227,7 @@ export default function piMarkdownRender(pi: ExtensionAPI): void {
 				}
 				default:
 					ctx.ui.notify(
-						"Usage: /md-render [status|on|off|depth <0..5>|prose|pills|boxes|mermaid|math|callouts|repair|reset]",
+						"Usage: /md-render [status|on|off|depth <0..5>|prose|pills|boxes|mermaid|math|callouts|images <auto|always|off>|repair|reset]",
 						"warning",
 					);
 			}
@@ -202,7 +238,17 @@ export default function piMarkdownRender(pi: ExtensionAPI): void {
 export { repairNestedFences, isMarkdownLang } from "./fence-repair.ts";
 export { DEFAULT_CONFIG, loadConfig, saveConfig, normalizeConfig } from "./config.ts";
 export { installMarkdownPatch } from "./patch.ts";
-export { renderCodeBox, renderMarkdownPreviewCard, renderRichPreviewCard, stripMarkers } from "./box.ts";
+export { renderCodeBox, renderImageCard, renderMarkdownPreviewCard, renderRichPreviewCard, stripMarkers } from "./box.ts";
 export { isMathLang, normalizeLatex, preprocessMarkdownMath, renderEnhancedLatex } from "./math.ts";
 export { isMermaidLang, renderMermaidDiagram, stripRedundantMermaidWarnings } from "./mermaid.ts";
 export { parseCallout, normalizeInlineHtmlTokens } from "./callout.ts";
+export {
+	clearGraphicsCache,
+	isClosedCodeFence,
+	renderMathImage,
+	renderMermaidImage,
+	resolveBeautifulMermaidSvg,
+	resolveGraphicsPalette,
+	shouldUseMathImage,
+	supportsTerminalImages,
+} from "./graphics.ts";

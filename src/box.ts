@@ -336,3 +336,31 @@ export function renderRichPreviewCard(options: RichPreviewCardOptions): string[]
 		preserveOuterBg,
 	});
 }
+
+export interface ImageCardOptions {
+	title: string;
+	imageLines: string[];
+	width: number;
+	theme: MarkdownTheme;
+	buttons: BoxButton[];
+	styleTitle?: (text: string) => string;
+}
+
+/**
+ * Header + inline terminal image lines + bottom rule (without side `│` borders on image rows,
+ * so Kitty/iTerm2 pixel placements remain cleanly aligned and compatible with TuiAltScreen cropping).
+ */
+export function renderImageCard(options: ImageCardOptions): string[] | undefined {
+	const { title, imageLines, width, theme, buttons, styleTitle } = options;
+	if (width < MIN_BOX_WIDTH || imageLines.length === 0) return undefined;
+
+	const borderFn = (t: string) =>
+		typeof theme.quoteBorder === "function" ? theme.quoteBorder(t) : theme.codeBlockBorder(t);
+	const titleFn = styleTitle ?? ((t: string) => theme.heading(t));
+
+	return [
+		buildTopBorder(width, title, buttons, borderFn, titleFn),
+		...imageLines,
+		borderFn(`╰${"─".repeat(Math.max(0, width - 2))}╯`),
+	];
+}

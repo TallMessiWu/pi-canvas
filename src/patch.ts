@@ -13,6 +13,7 @@ import {
 import {
 	languageLabel,
 	renderCodeBox,
+	renderImageCard,
 	renderMarkdownPreviewCard,
 	renderRichPreviewCard,
 	stripMarkers,
@@ -22,6 +23,14 @@ import {
 import { normalizeInlineHtmlTokens, parseCallout, renderCallout } from "./callout.ts";
 import type { MarkdownRenderConfig } from "./config.ts";
 import { isMarkdownLang } from "./fence-repair.ts";
+import {
+	isClosedCodeFence,
+	renderMathImage,
+	renderMermaidImage,
+	resolveGraphicsPalette,
+	shouldUseMathImage,
+	supportsTerminalImages,
+} from "./graphics.ts";
 import {
 	isMathLang,
 	preprocessMarkdownMath,
@@ -52,6 +61,7 @@ interface InlineStyleContext {
 }
 
 interface MarkdownInternals {
+	paddingX?: number;
 	theme: MarkdownTheme;
 	defaultTextStyle?: {
 		color?: (text: string) => string;
@@ -473,6 +483,7 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 		runtime.notifyError ??
 		((msg: string) => activeCtx?.ui?.notify?.(msg, "error"));
 	const feedbackMs = runtime.feedbackMs ?? COPIED_FEEDBACK_MS;
+	let renderTokenDepth = 0;
 
 	const enhanceInlineTokens = (
 		tokens: Token[],
@@ -567,6 +578,9 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 				return slot!.original.renderToken.call(this, token, width, nextTokenType, styleContext);
 			}
 
+			const isTopLevelBlock = (this[DEPTH_KEY] ?? 0) === 0 && renderTokenDepth === 0;
+			renderTokenDepth++;
+			try {
 			if (token.type === "heading" && config.richProse) {
 				return renderRichHeading(this, token as Tokens.Heading, width, nextTokenType, styleMuted);
 			}
@@ -600,12 +614,30 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 			if (token.type === "latexBlock" && config.math && this.options?.renderLatex !== false) {
 				const latexToken = token as Token & { raw: string; text: string; pending?: boolean };
 				if (!latexToken.pending && typeof latexToken.text === "string") {
+					const depth = this[DEPTH_KEY] ?? 0;
+					const paddingX = typeof this.paddingX === "number" ? this.paddingX : 0;
 					const indent = width >= 24 ? "  " : "";
 					const availWidth = Math.max(1, width - indent.length);
 					const rendered = renderEnhancedLatex(latexToken.text, {
 						display: true,
 						maxWidth: availWidth,
 					});
+
+					if (isTopLevelBlock && shouldUseMathImage(latexToken.text, rendered, config.images)) {
+						const img = renderMathImage(latexToken.text, {
+							maxWidthCells: availWidth,
+							palette: resolveGraphicsPalette(activeCtx?.ui?.theme),
+							indentCols: paddingX + indent.length,
+						});
+						if (img.status === "ready") {
+							const out = img.lines.slice();
+							if (nextTokenType && nextTokenType !== "space") {
+								out.push("");
+							}
+							return out;
+						}
+					}
+
 					if (rendered) {
 						const applyStyle = (text: string) =>
 							typeof this.applyBlockTextStyle === "function"
@@ -663,6 +695,7 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 				const full = isFullscreen();
 				const isCopied = rootState.copiedBlockId === blockId;
 				const innerWidth = width - 4;
+				const paddingX = typeof this.paddingX === "number" ? this.paddingX : 0;
 				const preserveOuterBg = Boolean(this.defaultTextStyle?.bgColor);
 				const styleCodeTitle = (t: string) => styleMuted(t, this.theme);
 
@@ -682,6 +715,82 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 
 				if (isMermaid) {
 					if (config.mermaid && innerWidth >= 16) {
+						const isRaw = rootState.rawBlocks.has(blockId);
+						const canUseImg =
+							isTopLevelBlock &&
+							config.images !== "off" &&
+							supportsTerminalImages() &&
+							isClosedCodeFence(codeToken.raw);
+						const preferImgFirst = canUseImg && config.images === "always";
+
+						const tryMermaidImg = () =>
+							renderMermaidImage(codeToken.text, codeToken.lang, {
+								maxWidthCells: innerWidth,
+								palette: resolveGraphicsPalette(activeCtx?.ui?.theme),
+								indentCols: paddingX + 2,
+								onReady: () => {
+									this.invalidate();
+									requestRender();
+								},
+							});
+
+						if (preferImgFirst) {
+							if (!isRaw) {
+								const img = tryMermaidImg();
+								if (img.status === "ready") {
+									const buttons: BoxButton[] = full
+										? [makeToggleButton(true, "image"), makeCopyButton()]
+										: [];
+									const card = renderImageCard({
+										title: "mermaid (img)",
+										imageLines: img.lines,
+										width,
+										theme: this.theme,
+										buttons,
+									});
+									if (card) {
+										if (nextTokenType && nextTokenType !== "space") card.push("");
+										return card;
+									}
+								}
+								if (img.status === "pending" && config.codeBoxes) {
+									const buttons: BoxButton[] = full ? [makeCopyButton()] : [];
+									const boxed = renderCodeBox({
+										code: codeToken.text,
+										lang: codeToken.lang,
+										width,
+										theme: this.theme,
+										buttons,
+										titleOverride: "mermaid · rendering…",
+										styleTitle: styleCodeTitle,
+										preserveOuterBg,
+									});
+									if (boxed) {
+										if (nextTokenType && nextTokenType !== "space") boxed.push("");
+										return boxed;
+									}
+								}
+							} else if (config.codeBoxes) {
+								const buttons: BoxButton[] = full
+									? [makeToggleButton(false, "image"), makeCopyButton()]
+									: [];
+								const boxed = renderCodeBox({
+									code: codeToken.text,
+									lang: codeToken.lang,
+									width,
+									theme: this.theme,
+									buttons,
+									titleOverride: languageLabel(codeToken.lang) || "mermaid",
+									styleTitle: styleCodeTitle,
+									preserveOuterBg,
+								});
+								if (boxed) {
+									if (nextTokenType && nextTokenType !== "space") boxed.push("");
+									return boxed;
+								}
+							}
+						}
+
 						const diagram = renderMermaidDiagram(codeToken.text, codeToken.lang, {
 							maxWidth: innerWidth,
 							theme: this.theme,
@@ -689,15 +798,46 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 							preserveOuterBg,
 						});
 						const canDiagram = diagram.ok;
-						const showDiagram = canDiagram && !rootState.rawBlocks.has(blockId);
+						// In `auto` image mode, if Unicode Mermaid either failed or had to flip
+						// orientation (TD <-> LR) to fit, upgrade to a crisp PNG that preserves
+						// the diagram's original layout.
+						const preferAutoImg =
+							canUseImg && !preferImgFirst && (!canDiagram || Boolean(diagram.titleSuffix));
 
-						const buttons: BoxButton[] = [];
-						if (full) {
-							if (canDiagram) buttons.push(makeToggleButton(showDiagram, "diagram"));
-							buttons.push(makeCopyButton());
+						let imgPending = false;
+						let canImgFallback = false;
+						if (preferAutoImg) {
+							if (!isRaw) {
+								const img = tryMermaidImg();
+								if (img.status === "ready") {
+									const buttons: BoxButton[] = full
+										? [makeToggleButton(true, "image"), makeCopyButton()]
+										: [];
+									const card = renderImageCard({
+										title: "mermaid (img)",
+										imageLines: img.lines,
+										width,
+										theme: this.theme,
+										buttons,
+									});
+									if (card) {
+										if (nextTokenType && nextTokenType !== "space") card.push("");
+										return card;
+									}
+								} else if (img.status === "pending") {
+									imgPending = true;
+								}
+							} else {
+								canImgFallback = true;
+							}
 						}
 
+						const showDiagram = canDiagram && !isRaw && !imgPending;
+
 						if (showDiagram && diagram.ok) {
+							const buttons: BoxButton[] = full
+								? [makeToggleButton(true, "diagram"), makeCopyButton()]
+								: [];
 							const title = diagram.titleSuffix ? `mermaid (${diagram.titleSuffix})` : "mermaid";
 							const card = renderRichPreviewCard({
 								title,
@@ -716,8 +856,15 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 						}
 
 						if (config.codeBoxes) {
-							const titleOverride =
-								!diagram.ok && diagram.tooWide && diagram.neededWidth
+							const buttons: BoxButton[] = [];
+							if (full) {
+								if (canImgFallback) buttons.push(makeToggleButton(false, "image"));
+								else if (canDiagram && !imgPending) buttons.push(makeToggleButton(false, "diagram"));
+								buttons.push(makeCopyButton());
+							}
+							const titleOverride = imgPending
+								? "mermaid · rendering…"
+								: !diagram.ok && diagram.tooWide && diagram.neededWidth
 									? `mermaid · ${diagram.neededWidth} cols`
 									: languageLabel(codeToken.lang) || "mermaid";
 							const boxed = renderCodeBox({
@@ -765,13 +912,40 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 						innerWidth >= 12
 							? renderEnhancedLatex(expr, { display: true, maxWidth: innerWidth })
 							: undefined;
-					const canPreview = Boolean(rendered);
+					const wantImg =
+						isTopLevelBlock &&
+						innerWidth >= 12 &&
+						isClosedCodeFence(codeToken.raw) &&
+						shouldUseMathImage(expr, rendered, config.images);
+					const imgOutcome =
+						wantImg && !rootState.rawBlocks.has(blockId)
+							? renderMathImage(expr, {
+									maxWidthCells: innerWidth,
+									palette: resolveGraphicsPalette(activeCtx?.ui?.theme),
+									indentCols: paddingX + 2,
+								})
+							: undefined;
+					const canPreview = Boolean(rendered) || imgOutcome?.status === "ready" || wantImg;
 					const showPreview = canPreview && !rootState.rawBlocks.has(blockId);
 
 					const buttons: BoxButton[] = [];
 					if (full) {
 						if (canPreview) buttons.push(makeToggleButton(showPreview, "preview"));
 						buttons.push(makeCopyButton());
+					}
+
+					if (showPreview && imgOutcome?.status === "ready") {
+						const card = renderImageCard({
+							title: "math (img)",
+							imageLines: imgOutcome.lines,
+							width,
+							theme: this.theme,
+							buttons,
+						});
+						if (card) {
+							if (nextTokenType && nextTokenType !== "space") card.push("");
+							return card;
+						}
 					}
 
 					if (showPreview && rendered) {
@@ -911,6 +1085,9 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 			}
 
 			return slot!.original.renderToken.call(this, token, width, nextTokenType, styleContext);
+			} finally {
+				renderTokenDepth--;
+			}
 		},
 
 		renderInlineTokens(this: MarkdownInternals, tokens, styleContext): string {

@@ -5,13 +5,27 @@ import { join } from "node:path";
 import test from "node:test";
 import {
 	Markdown,
+	resetCapabilitiesCache,
+	setCapabilities,
 	stripTerminalSequences,
 	visibleWidth,
 	type MarkdownTheme,
 	type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
-import { DEFAULT_CONFIG, loadConfig, saveConfig, type MarkdownRenderConfig } from "./config.ts";
+import {
+	DEFAULT_CONFIG,
+	loadConfig,
+	normalizeConfig,
+	saveConfig,
+	type MarkdownRenderConfig,
+} from "./config.ts";
 import { repairNestedFences } from "./fence-repair.ts";
+import {
+	clearGraphicsCache,
+	isClosedCodeFence,
+	resolveGraphicsPalette,
+	shouldUseMathImage,
+} from "./graphics.ts";
 import { preprocessMarkdownMath, renderEnhancedLatex } from "./math.ts";
 import { stripRedundantMermaidWarnings } from "./mermaid.ts";
 import { bumpRenderVersion, installMarkdownPatch } from "./patch.ts";
@@ -114,11 +128,18 @@ test("config load/save roundtrips and normalizes invalid fields", () => {
 	try {
 		const file = join(dir, "config.json");
 		assert.deepEqual(loadConfig(file), DEFAULT_CONFIG);
-		saveConfig({ ...DEFAULT_CONFIG, maxMarkdownDepth: 99, inlineCodePills: false }, file);
+		saveConfig(
+			{ ...DEFAULT_CONFIG, maxMarkdownDepth: 99, inlineCodePills: false, images: "always" },
+			file,
+		);
 		const reloaded = loadConfig(file);
 		assert.equal(reloaded.maxMarkdownDepth, 5);
 		assert.equal(reloaded.inlineCodePills, false);
 		assert.equal(reloaded.richProse, true);
+		assert.equal(reloaded.images, "always");
+		assert.equal(normalizeConfig({ images: true }).images, "auto");
+		assert.equal(normalizeConfig({ images: false }).images, "off");
+		assert.equal(normalizeConfig({ images: "bogus" }).images, "auto");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -545,7 +566,7 @@ test("code box headers/buttons use muted/success theme tokens and preserve outer
 });
 
 test("mermaid renders top-level, dialect fences, gantt, lists, nested markdown cards, and auto-reflows wide LR to TD", async () => {
-	const config: MarkdownRenderConfig = { ...DEFAULT_CONFIG, maxMarkdownDepth: 1 };
+	const config: MarkdownRenderConfig = { ...DEFAULT_CONFIG, maxMarkdownDepth: 1, images: "off" };
 	const copied: string[] = [];
 	const uninstall = installMarkdownPatch({
 		getConfig: () => config,
@@ -761,7 +782,7 @@ test("stripRedundantMermaidWarnings removes stale Pi fallback warnings after fen
 });
 
 test("mermaid auto-reflows wide fan-out TD flowcharts to LR and reports minimum neededWidth", () => {
-	const config: MarkdownRenderConfig = { ...DEFAULT_CONFIG };
+	const config: MarkdownRenderConfig = { ...DEFAULT_CONFIG, images: "off" };
 	const uninstall = installMarkdownPatch({
 		getConfig: () => config,
 		getPillBgAnsi: () => "",
@@ -855,7 +876,7 @@ test("preprocessMarkdownMath does not split single-line $$...$$ blocks across li
 });
 
 test("enhanced LaTeX normalizes extended commands, spaced inline math, mid-paragraph blocks, wide fallback, and fenced math cards", async () => {
-	const config: MarkdownRenderConfig = { ...DEFAULT_CONFIG, maxMarkdownDepth: 1 };
+	const config: MarkdownRenderConfig = { ...DEFAULT_CONFIG, maxMarkdownDepth: 1, images: "off" };
 	const copied: string[] = [];
 	const uninstall = installMarkdownPatch({
 		getConfig: () => config,
@@ -1045,6 +1066,221 @@ test("feature toggles disable mermaid, math, and callouts independently and pers
 		assert.ok(text.includes("\\alpha + \\beta"), "fenced math should stay raw code when math=false");
 		assert.ok(text.includes("[!NOTE]"), "callout marker should stay plain blockquote when callouts=false");
 	} finally {
+		uninstall();
+	}
+});
+
+test("graphics palette and shouldUseMathImage heuristics handle dark/light themes and formula complexity", () => {
+	const darkPalette = resolveGraphicsPalette({
+		getFgAnsi: (tok) =>
+			tok === "text"
+				? "\x1b[38;2;214;221;227m"
+				: tok === "accent"
+					? "\x1b[38;2;79;158;255m"
+					: "",
+		getBgAnsi: (tok) => (tok === "toolPendingBg" ? "\x1b[48;2;22;26;43m" : ""),
+	});
+	assert.equal(darkPalette.isDark, true);
+	assert.equal(darkPalette.bg, "#161a2b");
+	assert.equal(darkPalette.fg, "#d6dde3");
+
+	const lightPalette = resolveGraphicsPalette({
+		getFgAnsi: (tok) =>
+			tok === "text"
+				? "\x1b[38;2;30;37;42m"
+				: tok === "accent"
+					? "\x1b[38;2;0;88;173m"
+					: "",
+		getBgAnsi: (tok) => (tok === "toolPendingBg" ? "\x1b[48;2;238;242;247m" : ""),
+	});
+	assert.equal(lightPalette.isDark, false);
+	assert.equal(lightPalette.fg, "#1e252a");
+
+	setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+	try {
+		const simpleSrc = String.raw`a^2 + b^2 = c^2`;
+		const simpleUnicode = renderEnhancedLatex(simpleSrc, { display: true, maxWidth: 100 });
+		assert.equal(shouldUseMathImage(simpleSrc, simpleUnicode, "auto"), false);
+		assert.equal(shouldUseMathImage(simpleSrc, simpleUnicode, "always"), true);
+		assert.equal(shouldUseMathImage(simpleSrc, simpleUnicode, "off"), false);
+
+		const hif4Src = String.raw`V_i = \mathrm{E6M2} \times 2^{\left(\{\mathrm{E1\_8}\}_{\lceil i/8 \rceil} + \{\mathrm{E1\_16}\}_{\lceil i/4 \rceil}\right)} \times \{\mathrm{S1P2}\}_i`;
+		const hif4Unicode = renderEnhancedLatex(hif4Src, { display: true, maxWidth: 100 });
+		assert.equal(shouldUseMathImage(hif4Src, hif4Unicode, "auto"), true);
+
+		const cjkSrc = String.raw`Y = \underbrace{X}_{\text{输入}} \cdot W`;
+		const cjkUnicode = renderEnhancedLatex(cjkSrc, { display: true, maxWidth: 100 });
+		assert.equal(shouldUseMathImage(cjkSrc, cjkUnicode, "auto"), true);
+
+		assert.equal(isClosedCodeFence("```mermaid\nflowchart TD\nA-->B\n```"), true);
+		assert.equal(isClosedCodeFence("```mermaid\nflowchart TD\nA-->B"), false);
+	} finally {
+		resetCapabilitiesCache();
+	}
+});
+
+test("Kitty inline image rendering upgrades complex display math and respects non-image fallback & nesting", () => {
+	clearGraphicsCache();
+	let config: MarkdownRenderConfig = { ...DEFAULT_CONFIG, images: "auto" };
+	const uninstall = installMarkdownPatch({
+		getConfig: () => config,
+		getPillBgAnsi: () => "",
+		isFullscreen: () => true,
+	});
+	try {
+		const hif4Formula = String.raw`$$V_i = \mathrm{E6M2} \times 2^{\left(\{\mathrm{E1\_8}\}_{\lceil i/8 \rceil} + \{\mathrm{E1\_16}\}_{\lceil i/4 \rceil}\right)} \times \{\mathrm{S1P2}\}_i$$`;
+		const simpleFormula = String.raw`$$a^2 + b^2 = c^2$$`;
+		const quotedFormula = String.raw`> $$V_i = \mathrm{E6M2} \times 2^{a_{b}}$$`;
+		const mdSrc = [hif4Formula, "", simpleFormula, "", quotedFormula].join("\n");
+
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		bumpRenderVersion();
+		const md = new Markdown(preprocessMarkdownMath(mdSrc), 1, 0, createTestTheme());
+		const lines = md.render(110);
+		const joined = lines.join("\n");
+
+		// Complex formula becomes a Kitty image; simple formula stays Unicode; quoted formula stays Unicode (no border corruption).
+		const kittyLines = lines.filter((l) => l.includes("\x1b_G"));
+		assert.equal(kittyLines.length, 1, "only top-level complex display formula should emit Kitty image in auto mode");
+		assert.ok(kittyLines[0]!.startsWith("   \x1b_G"), "Kitty image line should preserve paddingX + indent");
+		const colsMatch = /,c=(\d+)/.exec(kittyLines[0]!);
+		assert.ok(colsMatch, "Kitty image should specify column count");
+		assert.ok(Number(colsMatch[1]) < 80, `formula PNG should keep natural cell width, got c=${colsMatch[1]}`);
+		assert.ok(plain(lines).join("\n").includes("a² + b² = c²"), "simple formula stays Unicode in auto mode");
+		assert.ok(joined.includes("│"), "blockquote formula remains intact inside blockquote border");
+
+		// `always` mode upgrades simple display formula too.
+		config = { ...DEFAULT_CONFIG, images: "always" };
+		bumpRenderVersion();
+		const alwaysLines = md.render(110);
+		const alwaysKitty = alwaysLines.filter((l) => l.includes("\x1b_G"));
+		assert.equal(alwaysKitty.length, 2, "always mode upgrades both top-level display formulas");
+
+		// Non-image terminal gracefully falls back to Unicode with zero Kitty sequences.
+		setCapabilities({ images: null, trueColor: true, hyperlinks: true });
+		bumpRenderVersion();
+		const fallbackLines = md.render(110);
+		assert.ok(!fallbackLines.some((l) => l.includes("\x1b_G")), "non-image terminal must not emit Kitty escapes");
+		assert.ok(plain(fallbackLines).join("\n").includes("E6M2"));
+	} finally {
+		resetCapabilitiesCache();
+		uninstall();
+	}
+});
+
+test("Kitty inline image rendering upgrades wide CJK Mermaid via async worker and supports raw/image toggle & copy", async () => {
+	clearGraphicsCache();
+	let config: MarkdownRenderConfig = { ...DEFAULT_CONFIG, images: "auto" };
+	const copied: string[] = [];
+	let rerenderCount = 0;
+	let resolveReady: (() => void) | undefined;
+	const readyPromise = new Promise<void>((r) => {
+		resolveReady = r;
+	});
+
+	const uninstall = installMarkdownPatch({
+		getConfig: () => config,
+		getPillBgAnsi: () => "",
+		isFullscreen: () => true,
+		copy: async (text) => {
+			copied.push(text);
+		},
+		requestRender: () => {
+			rerenderCount++;
+			resolveReady?.();
+		},
+		feedbackMs: 50,
+	});
+
+	const wideCjkMermaid = [
+		"```mermaid",
+		"flowchart TD",
+		'  subgraph G1["Group 1 (16 elements)"]',
+		'    A1["16x FP4 尾数"] --> S1["1x FP8 局部缩放"]',
+		"  end",
+		'  subgraph G2["Group 2 (16 elements)"]',
+		'    A2["16x FP4 尾数"] --> S2["1x FP8 局部缩放"]',
+		"  end",
+		'  subgraph G3["Group 3 (16 elements)"]',
+		'    A3["16x FP4 尾数"] --> S3["1x FP8 局部缩放"]',
+		"  end",
+		'  subgraph G4["Group 4 (16 elements)"]',
+		'    A4["16x FP4 尾数"] --> S4["1x FP8 局部缩放"]',
+		"  end",
+		'  S1 --> G["FP32 全局缩放"]',
+		"  S2 --> G",
+		"  S3 --> G",
+		"  S4 --> G",
+		"```",
+	].join("\n");
+
+	const compactMermaid = [
+		"```mermaid",
+		"flowchart TD",
+		'  A["E6M2"] --> B["E1_16"] --> C["E1_8"] --> D["S1P2"]',
+		"```",
+	].join("\n");
+
+	try {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		bumpRenderVersion();
+
+		const md = new Markdown(wideCjkMermaid, 0, 0, createTestTheme()) as Markdown & {
+			handleMouse?: (e: TuiMouseEvent) => { handled?: boolean; render?: boolean } | undefined;
+		};
+
+		// First render either hits disk cache immediately (`ready`) or queues worker (`pending`).
+		let lines = md.render(100);
+		if (!lines.some((l) => l.includes("\x1b_G"))) {
+			assert.ok(plain(lines).join("\n").includes("mermaid · rendering…"), "async CJK mermaid shows rendering placeholder");
+			await Promise.race([
+				readyPromise,
+				new Promise((_, rej) => {
+					const t = setTimeout(() => rej(new Error("timed out waiting for async mermaid PNG")), 5000);
+					t.unref();
+				}),
+			]);
+			assert.ok(rerenderCount >= 1, "onReady should trigger requestRender");
+			lines = md.render(100);
+		}
+
+		const plainLines = plain(lines);
+		const joinedPlain = plainLines.join("\n");
+		assert.ok(lines.some((l) => l.includes("\x1b_G")), "wide CJK mermaid should render as Kitty image");
+		assert.ok(joinedPlain.includes("╭─ mermaid (img) "), "image card header should indicate mermaid (img)");
+
+		// Click `⧉ copy` and `raw` toggle on the image card header.
+		const headerRow = plainLines.findIndex(
+			(l) => l.includes("╭─ mermaid (img) ") && l.includes("raw") && l.includes("⧉ copy"),
+		);
+		assert.ok(headerRow >= 0, "mermaid (img) header should expose raw & copy buttons");
+		const rawCol = visibleWidth(plainLines[headerRow]!.slice(0, plainLines[headerRow]!.indexOf("raw")));
+		const copyCol = visibleWidth(plainLines[headerRow]!.slice(0, plainLines[headerRow]!.indexOf("⧉ copy")));
+
+		md.handleMouse?.({ type: "press", button: "left", x: copyCol, y: headerRow } as TuiMouseEvent);
+		md.handleMouse?.({ type: "click", button: "left", x: copyCol, y: headerRow } as TuiMouseEvent);
+		await new Promise((r) => setTimeout(r, 10));
+		assert.ok(copied.at(-1)?.includes('subgraph G1["Group 1 (16 elements)"]'), "copy should copy raw Mermaid source");
+
+		md.handleMouse?.({ type: "press", button: "left", x: rawCol, y: headerRow } as TuiMouseEvent);
+		md.handleMouse?.({ type: "click", button: "left", x: rawCol, y: headerRow } as TuiMouseEvent);
+		const rawView = md.render(100);
+		assert.ok(!rawView.some((l) => l.includes("\x1b_G")), "raw view should hide Kitty image");
+		assert.ok(plain(rawView).join("\n").includes("image"), "raw view should expose image toggle button");
+
+		// Compact mermaid stays crisp Unicode in `auto` mode, and upgrades to Kitty PNG in `always` mode.
+		const compactMd = new Markdown(compactMermaid, 0, 0, createTestTheme());
+		const compactAuto = compactMd.render(100);
+		assert.ok(!compactAuto.some((l) => l.includes("\x1b_G")), "compact mermaid stays Unicode in auto mode");
+		assert.ok(plain(compactAuto).join("\n").includes("╭─ mermaid "));
+
+		config = { ...DEFAULT_CONFIG, images: "always" };
+		bumpRenderVersion();
+		const compactAlways = compactMd.render(100);
+		assert.ok(compactAlways.some((l) => l.includes("\x1b_G")), "compact mermaid renders as Kitty image in always mode");
+		assert.ok(plain(compactAlways).join("\n").includes("╭─ mermaid (img) "));
+	} finally {
+		resetCapabilitiesCache();
 		uninstall();
 	}
 });

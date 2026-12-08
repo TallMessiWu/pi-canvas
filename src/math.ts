@@ -673,6 +673,8 @@ export interface EnhancedLatexResult {
 	text: string;
 	/** True when 2D display layout fit cleanly (should NOT be word-wrapped). */
 	is2D: boolean;
+	/** True when 2D display math exceeded `maxWidth` and degraded to compact inline form. */
+	degradedFrom2D?: boolean;
 }
 
 /**
@@ -709,9 +711,9 @@ export function renderEnhancedLatex(
 				// Too wide for 2D stacked layout -> fall back to compact Unicode form that wraps cleanly.
 				const compact = renderLatex(expr, { display: false });
 				if (compact !== undefined) {
-					return { text: compact, is2D: false };
+					return { text: compact, is2D: false, degradedFrom2D: true };
 				}
-				return { text: twoD, is2D: false };
+				return { text: twoD, is2D: false, degradedFrom2D: true };
 			}
 			const compact = renderLatex(expr, { display: false });
 			if (compact !== undefined) {

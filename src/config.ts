@@ -2,6 +2,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
+export type ImageRenderMode = "auto" | "always" | "off";
+
 export interface MarkdownRenderConfig {
 	/** Master toggle for rich rendering (headings, bullets, code boxes, markdown previews). */
 	enabled: boolean;
@@ -27,6 +29,13 @@ export interface MarkdownRenderConfig {
 	math: boolean;
 	/** Render GitHub-style callout alerts (> [!NOTE], > [!WARNING], etc.) and safe inline HTML (<br>, <sup>, <sub>, <kbd>). */
 	callouts: boolean;
+	/**
+	 * Inline terminal image rendering (Kitty / iTerm2 graphics protocol) for complex LaTeX and Mermaid diagrams:
+	 * - "auto" (default): upgrade complex/degraded display math and wide/unrenderable Mermaid blocks to crisp PNGs
+	 * - "always": render all display math and Mermaid blocks as crisp PNGs when the terminal supports images
+	 * - "off": pure Unicode/ASCII text rendering only
+	 */
+	images: ImageRenderMode;
 	/** Minimum inner content width required to render a nested markdown preview card. */
 	minPreviewWidth: number;
 }
@@ -41,6 +50,7 @@ export const DEFAULT_CONFIG: Readonly<MarkdownRenderConfig> = Object.freeze({
 	mermaid: true,
 	math: true,
 	callouts: true,
+	images: "auto",
 	minPreviewWidth: 24,
 });
 
@@ -59,6 +69,13 @@ function clampWidth(value: unknown, fallback: number): number {
 	return Math.max(16, Math.min(80, Math.floor(value)));
 }
 
+function normalizeImageMode(value: unknown, fallback: ImageRenderMode): ImageRenderMode {
+	if (value === "auto" || value === "always" || value === "off") return value;
+	if (value === true) return "auto";
+	if (value === false) return "off";
+	return fallback;
+}
+
 export function normalizeConfig(raw: unknown): MarkdownRenderConfig {
 	const src = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
 	return {
@@ -75,6 +92,7 @@ export function normalizeConfig(raw: unknown): MarkdownRenderConfig {
 		mermaid: typeof src.mermaid === "boolean" ? src.mermaid : DEFAULT_CONFIG.mermaid,
 		math: typeof src.math === "boolean" ? src.math : DEFAULT_CONFIG.math,
 		callouts: typeof src.callouts === "boolean" ? src.callouts : DEFAULT_CONFIG.callouts,
+		images: normalizeImageMode(src.images, DEFAULT_CONFIG.images),
 		minPreviewWidth: clampWidth(src.minPreviewWidth, DEFAULT_CONFIG.minPreviewWidth),
 	};
 }
@@ -105,6 +123,7 @@ export function formatConfigSummary(config: MarkdownRenderConfig): string {
 		`mermaid=${config.mermaid ? "on" : "off"}`,
 		`math=${config.math ? "on" : "off"}`,
 		`callouts=${config.callouts ? "on" : "off"}`,
+		`images=${config.images}`,
 		`repair=${config.repairNestedFences ? "on" : "off"}`,
 	].join(" · ");
 }
