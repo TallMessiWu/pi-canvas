@@ -45,7 +45,7 @@ interface CachedPng {
 	displayWidthPx: number;
 }
 
-const RENDER_VERSION = "v2";
+const RENDER_VERSION = "v3";
 const MAX_PNG_WIDTH_PX = 3600;
 const MAX_MEMORY_CACHE = 64;
 const MAX_FAILED_KEYS = 256;
@@ -490,7 +490,6 @@ function buildMathSvgDocument(
 	mjx: MathJaxRunner,
 	texSource: string,
 	palette: GraphicsPalette,
-	maxDisplayW: number,
 	cellHeightPx: number,
 	rasterOversample: number,
 ): { svg: string; pxW: number; pxH: number; displayW: number; needsCjk: boolean } | null {
@@ -512,15 +511,16 @@ function buildMathSvgDocument(
 
 	// MathJax SVG uses 1000 units per em. Scale 1em to ~1.15x terminal cell height so main
 	// math symbols match prose readability and nested sub/superscripts remain crisp.
+	// Rasterize independently of viewport column width so window/sidebar resizes hit cache
+	// and scale smoothly in the terminal without re-rendering or changing image IDs.
 	const emInCellPx = Math.max(18, cellHeightPx * 1.15);
 	const baseDisplayScale = emInCellPx / 1000;
 	const displayPadX = Math.max(12, Math.round(cellHeightPx * 0.65));
 	const displayPadY = Math.max(8, Math.round(cellHeightPx * 0.42));
 	const idealDisplayW = vbW * baseDisplayScale + displayPadX * 2;
-	const safeMaxDisplayW = Math.max(160, maxDisplayW);
 	const displayScale =
-		idealDisplayW > safeMaxDisplayW
-			? (safeMaxDisplayW - displayPadX * 2) / Math.max(1, vbW)
+		idealDisplayW > MAX_PNG_WIDTH_PX
+			? (MAX_PNG_WIDTH_PX - displayPadX * 2) / Math.max(1, vbW)
 			: baseDisplayScale;
 
 	const displayW = Math.max(48, Math.round(vbW * displayScale + displayPadX * 2));
@@ -563,12 +563,10 @@ export function renderMathImage(texSource: string, options: MathImageOptions): T
 	if (!trimmed) return { status: "unavailable" };
 
 	const cell = getCellDimensions();
-	const cellW = Math.max(1, cell.widthPx);
 	const cellH = Math.max(1, cell.heightPx);
 	const rasterOversample = getRasterOversample(cellH);
 	const maxWidthCells = Math.max(8, Math.floor(options.maxWidthCells));
-	const maxDisplayW = maxWidthCells * cellW;
-	const cacheKey = `math|${RENDER_VERSION}|${options.palette.key}|${cellH}|${maxDisplayW}|${trimmed}`;
+	const cacheKey = `math|${RENDER_VERSION}|${options.palette.key}|${cellH}|${trimmed}`;
 
 	// Fast hit: memory or disk cache.
 	let cached = pngMemoryCache.get(cacheKey);
@@ -577,8 +575,8 @@ export function renderMathImage(texSource: string, options: MathImageOptions): T
 		if (diskHit) {
 			diskHit.displayWidthPx =
 				diskHit.widthPx >= MAX_PNG_WIDTH_PX
-					? maxDisplayW
-					: Math.min(maxDisplayW, Math.round(diskHit.widthPx / rasterOversample));
+					? MAX_PNG_WIDTH_PX
+					: Math.round(diskHit.widthPx / rasterOversample);
 			cached = diskHit;
 		}
 	}
@@ -589,7 +587,7 @@ export function renderMathImage(texSource: string, options: MathImageOptions): T
 		if (!mjx || !resvgMod) return { status: "unavailable" };
 
 		try {
-			const built = buildMathSvgDocument(mjx, trimmed, options.palette, maxDisplayW, cellH, rasterOversample);
+			const built = buildMathSvgDocument(mjx, trimmed, options.palette, cellH, rasterOversample);
 			if (!built) return { status: "unavailable" };
 
 			const resvg = new resvgMod.Resvg(built.svg, {
@@ -717,8 +715,10 @@ export function renderMermaidImage(
 	const cellH = Math.max(1, cell.heightPx);
 	const rasterOversample = getRasterOversample(cellH);
 	const maxWidthCells = Math.max(12, Math.floor(options.maxWidthCells));
-	const maxDisplayW = maxWidthCells * cellW;
-	const cacheKey = `mermaid|${RENDER_VERSION}|${options.palette.key}|${cellH}|${maxDisplayW}|${src}`;
+	// Key independently of viewport column width so opening/closing sidebars or resizing
+	// the window hits cache instantly (never flashing back to `pending` / code box) and
+	// reuses the same Kitty image ID while `formatTerminalImageLines` scales cleanly.
+	const cacheKey = `mermaid|${RENDER_VERSION}|${options.palette.key}|${cellH}|${src}`;
 	if (failedImageKeys.has(cacheKey)) return { status: "unavailable" };
 
 	let cached = pngMemoryCache.get(cacheKey);
@@ -727,8 +727,8 @@ export function renderMermaidImage(
 		if (diskHit) {
 			diskHit.displayWidthPx =
 				diskHit.widthPx >= MAX_PNG_WIDTH_PX
-					? maxDisplayW
-					: Math.min(maxDisplayW, Math.round(diskHit.widthPx / rasterOversample));
+					? MAX_PNG_WIDTH_PX
+					: Math.round(diskHit.widthPx / rasterOversample);
 			cached = diskHit;
 		}
 	}
@@ -763,8 +763,8 @@ export function renderMermaidImage(
 			// beautiful-mermaid lays out node labels at 13 SVG units. Map 13 units -> ~0.72 * cellH
 			// so compact diagrams match terminal prose readability and wide diagrams fill the card.
 			const svgToCellPx = (cellH * 0.72) / 13;
-			const idealDisplayW = dims ? Math.round(dims.width * svgToCellPx) : maxDisplayW;
-			displayWidthPx = Math.min(maxDisplayW, Math.max(Math.round(cellW * 16), idealDisplayW));
+			const idealDisplayW = dims ? Math.round(dims.width * svgToCellPx) : Math.round(cellW * 120);
+			displayWidthPx = Math.min(MAX_PNG_WIDTH_PX, Math.max(Math.round(cellW * 16), idealDisplayW));
 			targetPngWidth = Math.min(
 				MAX_PNG_WIDTH_PX,
 				Math.max(480, Math.round(displayWidthPx * rasterOversample)),

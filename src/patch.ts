@@ -43,6 +43,7 @@ import {
 	isPreRenderedDiagramParagraph,
 	renderMermaidDiagram,
 } from "./mermaid.ts";
+import { installScrollResizeAnchor } from "./scroll-anchor.ts";
 import { wrapRichAnsi } from "./wrap.ts";
 
 const SLOT_KEY = Symbol.for("pi.markdown-render.slot.v1");
@@ -1224,8 +1225,10 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 	};
 
 	slot.handlers = handlers;
+	const uninstallScrollAnchor = installScrollResizeAnchor(() => runtime.getConfig().enabled);
 
 	return () => {
+		uninstallScrollAnchor();
 		if (slot && slot.handlers === handlers) {
 			slot.handlers = undefined;
 		}

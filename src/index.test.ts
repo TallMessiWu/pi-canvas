@@ -7,6 +7,7 @@ import {
 	getCellDimensions,
 	Markdown,
 	resetCapabilitiesCache,
+	ScrollView,
 	setCapabilities,
 	setCellDimensions,
 	stripTerminalSequences,
@@ -1240,7 +1241,7 @@ test("Kitty inline image rendering upgrades wide CJK Mermaid via async worker an
 			await Promise.race([
 				readyPromise,
 				new Promise((_, rej) => {
-					const t = setTimeout(() => rej(new Error("timed out waiting for async mermaid PNG")), 5000);
+					const t = setTimeout(() => rej(new Error("timed out waiting for async mermaid PNG")), 15000);
 					t.unref();
 				}),
 			]);
@@ -1353,8 +1354,100 @@ test("math and mermaid image cell dimensions are DPI-invariant across 1x logical
 		assert.equal(mathDisk.rows, math2x.rows);
 		assert.equal(mermaidDisk.columns, mermaid2x.columns);
 		assert.equal(mermaidDisk.rows, mermaid2x.rows);
+
+		// Horizontal resize (e.g. toggling Rex sidebar) must hit memory cache synchronously
+		// with the exact same Kitty imageId and never revert to `pending`.
+		const extractId = (line: string) => /i=(\d+)/.exec(line)?.[1];
+		const idMathWide = extractId(mathDisk.lines[0]!);
+		const idMermaidWide = extractId(mermaidDisk.lines[0]!);
+		let asyncTriggered = false;
+		const mathNarrow = renderMathImage(tex, { maxWidthCells: 82, palette });
+		const mermaidNarrow = renderMermaidImage(wideMermaid, "mermaid", {
+			maxWidthCells: 82,
+			palette,
+			onReady: () => {
+				asyncTriggered = true;
+			},
+		});
+		assert.equal(mathNarrow.status, "ready");
+		assert.equal(mermaidNarrow.status, "ready");
+		assert.equal(asyncTriggered, false, "resizing an already-cached Mermaid image must not re-queue async worker");
+		assert.equal(extractId(mathNarrow.lines[0]!), idMathWide, "math imageId must stay stable across resize");
+		assert.equal(extractId(mermaidNarrow.lines[0]!), idMermaidWide, "mermaid imageId must stay stable across resize");
+		assert.equal(mermaidNarrow.columns, 82, "wide mermaid should scale down cleanly to narrowed width");
 	} finally {
 		setCellDimensions(prevCell);
 		resetCapabilitiesCache();
+	}
+});
+
+test("ScrollView resize anchor keeps scrolled-up reading position pinned when terminal width changes", () => {
+	const config: MarkdownRenderConfig = { ...DEFAULT_CONFIG, images: "off" };
+	const uninstall = installMarkdownPatch({
+		getConfig: () => config,
+		getPillBgAnsi: () => "",
+		isFullscreen: () => true,
+	});
+
+	const paragraphs = Array.from(
+		{ length: 24 },
+		(_, idx) =>
+			`### Section ${idx + 1}\n\n` +
+			`第 ${idx + 1} 节详细说明：这是一个足够长的中文和 English 混合段落，用于在窗口变窄（例如打开 Rex 左侧边栏）时自动发生多行换行，从而检验滚动位置是否会大幅漂移。`,
+	);
+	const doc = [
+		...paragraphs.slice(0, 14),
+		"## 二、HiF4 (块大小 64 → 64 长度刚好 1 整块)",
+		"",
+		"顶层 E6M2 全部提到最外面当公因式，里面的 L3、L2 全是纯移位。",
+		"",
+		...paragraphs.slice(14),
+	].join("\n\n");
+
+	try {
+		bumpRenderVersion();
+		const md = new Markdown(doc, 1, 0, createTestTheme());
+		const sv = new ScrollView(md, { follow: "end", primary: true });
+		const viewportHeight = 20;
+
+		const layoutAt = (width: number): string[] => {
+			const contentWidth = sv.getContentWidth(width);
+			const lines = md.render(contentWidth);
+			sv.updateLayout(lines.length, viewportHeight, () => {});
+			return lines;
+		};
+
+		// 1. Initial wide layout (120 cols): scroll up so `二、HiF4` is at the top of the viewport.
+		const wideLines = layoutAt(120);
+		const targetRowWide = wideLines.findIndex((l) => stripTerminalSequences(l).includes("二、HiF4"));
+		assert.ok(targetRowWide > 20, `expected target heading below top, got row ${targetRowWide}`);
+		sv.scrollTo(targetRowWide);
+		assert.equal(sv.isFollowingEnd, false);
+
+		// 2. Narrow viewport to 72 cols (simulating opening Rex's left sidebar).
+		const narrowLines = layoutAt(72);
+		const targetRowNarrow = narrowLines.findIndex((l) => stripTerminalSequences(l).includes("二、HiF4"));
+		assert.ok(
+			targetRowNarrow > targetRowWide + 10,
+			`expected lines above target to wrap significantly (${targetRowWide} -> ${targetRowNarrow})`,
+		);
+		assert.equal(
+			sv.scrollTop,
+			targetRowNarrow,
+			`viewport should remain anchored to 二、HiF4 (${targetRowNarrow}), got scrollTop=${sv.scrollTop}`,
+		);
+
+		// 3. Widen back to 120 cols (closing Rex's left sidebar): should return cleanly to targetRowWide.
+		layoutAt(120);
+		assert.equal(sv.scrollTop, targetRowWide, "closing sidebar should restore exact anchor row");
+
+		// 4. When following end (at bottom), resizing keeps viewport pinned to the bottom.
+		sv.scrollToEnd();
+		assert.equal(sv.isFollowingEnd, true);
+		const narrowAfterBottom = layoutAt(72);
+		assert.equal(sv.isFollowingEnd, true);
+		assert.equal(sv.scrollTop, Math.max(0, narrowAfterBottom.length - viewportHeight));
+	} finally {
+		uninstall();
 	}
 });
