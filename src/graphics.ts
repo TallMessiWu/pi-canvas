@@ -263,23 +263,36 @@ function discoverFonts(): FontSet {
 		{ path: "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", family: "DejaVu Sans" },
 		{ path: "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", family: "Liberation Sans" },
 		{ path: "/usr/share/fonts/TTF/DejaVuSans.ttf", family: "DejaVu Sans" },
+		{ path: "/mnt/c/Windows/Fonts/segoeui.ttf", family: "Segoe UI" },
+		{ path: "C:\\Windows\\Fonts\\segoeui.ttf", family: "Segoe UI" },
 	];
 
-	const cjkCandidates: Array<{ path: string; family: string }> = [
+	const cjkCandidates: Array<{ path: string; family: string; boldPath?: string }> = [
 		{ path: "/System/Library/Fonts/Hiragino Sans GB.ttc", family: "Hiragino Sans GB" },
 		{ path: "/System/Library/Fonts/STHeiti Light.ttc", family: "STHeiti" },
 		{ path: "/System/Library/Fonts/Supplemental/Arial Unicode.ttf", family: "Arial Unicode MS" },
 		{ path: "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", family: "Noto Sans CJK SC" },
 		{ path: "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", family: "Noto Sans CJK SC" },
 		{ path: "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc", family: "Noto Sans CJK SC" },
+		{ path: "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", family: "WenQuanYi Micro Hei" },
+		{ path: "/mnt/c/Windows/Fonts/msyh.ttc", family: "Microsoft YaHei", boldPath: "/mnt/c/Windows/Fonts/msyhbd.ttc" },
+		{ path: "/mnt/c/Windows/Fonts/simhei.ttf", family: "SimHei" },
+		{ path: "C:\\Windows\\Fonts\\msyh.ttc", family: "Microsoft YaHei", boldPath: "C:\\Windows\\Fonts\\msyhbd.ttc" },
 	];
 
 	const latinFound = latinCandidates.find((c) => existsSync(c.path));
 	const cjkFound = cjkCandidates.find((c) => existsSync(c.path));
+	const cjkFiles: string[] = [];
+	if (cjkFound) {
+		cjkFiles.push(cjkFound.path);
+		if (cjkFound.boldPath && existsSync(cjkFound.boldPath)) {
+			cjkFiles.push(cjkFound.boldPath);
+		}
+	}
 
 	cachedFonts = {
 		latinFiles: latinFound ? [latinFound.path] : [],
-		cjkFiles: cjkFound ? [cjkFound.path] : [],
+		cjkFiles,
 		latinFamily: latinFound?.family ?? "sans-serif",
 		cjkFamily: cjkFound?.family ?? latinFound?.family ?? "sans-serif",
 	};
