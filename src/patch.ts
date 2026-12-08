@@ -1,0 +1,654 @@
+import { copyToClipboard, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	Markdown,
+	TuiAltScreen,
+	visibleWidth,
+	wrapTextWithAnsi,
+	type MarkdownTheme,
+	type Token,
+	type Tokens,
+	type TUI,
+	type TuiMouseEvent,
+	type TuiMouseEventResult,
+} from "@earendil-works/pi-tui";
+import {
+	languageLabel,
+	renderCodeBox,
+	renderMarkdownPreviewCard,
+	stripMarkers,
+	type BoxButton,
+	type Hit,
+} from "./box.ts";
+import type { MarkdownRenderConfig } from "./config.ts";
+import { isMarkdownLang } from "./fence-repair.ts";
+
+const SLOT_KEY = Symbol.for("pi.markdown-render.slot.v1");
+const STATE_KEY = Symbol.for("pi.markdown-render.state.v1");
+const DEPTH_KEY = Symbol.for("pi.markdown-render.depth.v1");
+const ROOT_STATE_KEY = Symbol.for("pi.markdown-render.root-state.v1");
+
+const COPIED_FEEDBACK_MS = 1500;
+const MERMAID_LANGS = new Set([
+	"mermaid",
+	"statediagram",
+	"statediagram-v2",
+	"classdiagram",
+	"classdiagram-v2",
+	"erdiagram",
+	"sequencediagram",
+]);
+
+const UNORDERED_BULLETS = ["• ", "◦ ", "▪ "] as const;
+
+interface InlineStyleContext {
+	applyText: (text: string) => string;
+	stylePrefix: string;
+}
+
+interface MarkdownInternals {
+	theme: MarkdownTheme;
+	defaultTextStyle?: {
+		color?: (text: string) => string;
+		bgColor?: (text: string) => string;
+		bold?: boolean;
+		italic?: boolean;
+		strikethrough?: boolean;
+		underline?: boolean;
+	};
+	options?: {
+		preserveOrderedListMarkers?: boolean;
+		preserveBackslashEscapes?: boolean;
+		renderLatex?: boolean;
+	};
+	invalidate(): void;
+	render(width: number): string[];
+	renderToken(
+		token: Token,
+		width: number,
+		nextTokenType?: string,
+		styleContext?: InlineStyleContext,
+	): string[];
+	renderInlineTokens(tokens: Token[], styleContext?: InlineStyleContext): string;
+	renderList(
+		token: Tokens.List,
+		depth: number,
+		width: number,
+		styleContext?: InlineStyleContext,
+	): string[];
+	getStylePrefix(styleFn: (text: string) => string): string;
+	getOrderedListMarker?(item: Tokens.ListItem): string | undefined;
+	handleMouse?(event: TuiMouseEvent): TuiMouseEventResult | undefined;
+	[STATE_KEY]?: RootState;
+	[DEPTH_KEY]?: number;
+	[ROOT_STATE_KEY]?: RootState;
+}
+
+interface BlockEntry {
+	code: string;
+	lang: string | undefined;
+	isMarkdown: boolean;
+}
+
+interface RootState {
+	nextId: number;
+	ids: Map<string, number>;
+	blocks: Map<number, BlockEntry>;
+	rawBlocks: Set<number>;
+	copiedBlockId: number | undefined;
+	copiedTimer: ReturnType<typeof setTimeout> | undefined;
+	full: boolean | undefined;
+	version: number;
+	out?: {
+		raw: string[];
+		lines: string[];
+		hits: Hit[];
+		copiedBlockId: number | undefined;
+		rawKey: string;
+	};
+}
+
+interface PatchHandlers {
+	render(this: MarkdownInternals, width: number): string[];
+	renderToken(
+		this: MarkdownInternals,
+		token: Token,
+		width: number,
+		nextTokenType?: string,
+		styleContext?: InlineStyleContext,
+	): string[];
+	renderInlineTokens(
+		this: MarkdownInternals,
+		tokens: Token[],
+		styleContext?: InlineStyleContext,
+	): string;
+	renderList(
+		this: MarkdownInternals,
+		token: Tokens.List,
+		depth: number,
+		width: number,
+		styleContext?: InlineStyleContext,
+	): string[];
+	handleMouse(this: MarkdownInternals, event: TuiMouseEvent): TuiMouseEventResult | undefined;
+}
+
+interface PatchSlot {
+	original: {
+		render: MarkdownInternals["render"];
+		renderToken: MarkdownInternals["renderToken"];
+		renderInlineTokens: MarkdownInternals["renderInlineTokens"];
+		renderList: MarkdownInternals["renderList"];
+		handleMouse: MarkdownInternals["handleMouse"];
+	};
+	handlers?: PatchHandlers;
+}
+
+export interface PatchRuntime {
+	getConfig: () => MarkdownRenderConfig;
+	getPillBgAnsi: () => string;
+	isFullscreen?: () => boolean;
+	copy?: (text: string) => Promise<void>;
+	requestRender?: () => void;
+	notifyError?: (message: string) => void;
+	feedbackMs?: number;
+}
+
+let activeTui: TUI | undefined;
+let activeCtx: ExtensionContext | undefined;
+let configVersion = 0;
+
+export function setActiveTui(tui: TUI | undefined): void {
+	activeTui = tui;
+}
+
+export function setActiveContext(ctx: ExtensionContext | undefined): void {
+	activeCtx = ctx;
+}
+
+export function bumpRenderVersion(): void {
+	configVersion++;
+	activeTui?.invalidate?.();
+	activeTui?.requestRender?.();
+}
+
+export function defaultIsFullscreen(): boolean {
+	return activeTui === undefined || activeTui instanceof TuiAltScreen;
+}
+
+export function defaultPillBgAnsi(): string {
+	const theme = activeCtx?.ui?.theme;
+	if (!theme) return "";
+	try {
+		return theme.getBgAnsi("toolPendingBg") || theme.getBgAnsi("userMessageBg") || "";
+	} catch {
+		return "";
+	}
+}
+
+function getRootState(md: MarkdownInternals): RootState {
+	if (md[ROOT_STATE_KEY]) return md[ROOT_STATE_KEY];
+	if (!md[STATE_KEY]) {
+		md[STATE_KEY] = {
+			nextId: 1,
+			ids: new Map(),
+			blocks: new Map(),
+			rawBlocks: new Set(),
+			copiedBlockId: undefined,
+			copiedTimer: undefined,
+			full: undefined,
+			version: configVersion,
+		};
+	}
+	return md[STATE_KEY];
+}
+
+function idForToken(state: RootState, token: Token): number {
+	const key = token.raw ?? "";
+	let id = state.ids.get(key);
+	if (id === undefined) {
+		id = state.nextId++;
+		state.ids.set(key, id);
+	}
+	return id;
+}
+
+function rawSetKey(rawBlocks: Set<number>): string {
+	if (rawBlocks.size === 0) return "";
+	return Array.from(rawBlocks)
+		.sort((a, b) => a - b)
+		.join(",");
+}
+
+function renderRichHeading(
+	md: MarkdownInternals,
+	token: Tokens.Heading,
+	width: number,
+	nextTokenType: string | undefined,
+): string[] {
+	const depth = token.depth;
+	const headingStyleFn =
+		depth === 1
+			? (text: string) => md.theme.heading(md.theme.bold(md.theme.underline(text)))
+			: (text: string) => md.theme.heading(md.theme.bold(text));
+
+	const stylePrefix =
+		typeof md.getStylePrefix === "function" ? md.getStylePrefix(headingStyleFn) : "";
+	const headingStyleContext: InlineStyleContext = {
+		applyText: headingStyleFn,
+		stylePrefix,
+	};
+
+	const headingText = md.renderInlineTokens(token.tokens || [], headingStyleContext);
+	const lines: string[] = [];
+
+	if (depth === 1) {
+		lines.push(headingText);
+		const ruleWidth = Math.min(width, Math.max(12, visibleWidth(headingText)));
+		lines.push(md.theme.hr("━".repeat(ruleWidth)));
+	} else if (depth === 2) {
+		lines.push(md.theme.heading(md.theme.bold("▌ ")) + headingText);
+	} else if (depth === 3) {
+		lines.push(md.theme.heading("▎ ") + headingText);
+	} else {
+		const accent =
+			typeof md.theme.quoteBorder === "function"
+				? md.theme.quoteBorder("▸ ")
+				: md.theme.heading("▸ ");
+		lines.push(accent + headingText);
+	}
+
+	if (nextTokenType && nextTokenType !== "space") {
+		lines.push("");
+	}
+	return lines;
+}
+
+function renderRichList(
+	md: MarkdownInternals,
+	token: Tokens.List,
+	depth: number,
+	width: number,
+	styleContext: InlineStyleContext | undefined,
+): string[] {
+	const lines: string[] = [];
+	const indent = "  ".repeat(depth);
+	const startNumber = typeof token.start === "number" ? token.start : 1;
+
+	for (let i = 0; i < token.items.length; i++) {
+		const item = token.items[i]!;
+		const isLastItem = i === token.items.length - 1;
+
+		let marker: string;
+		if (item.task) {
+			marker = item.checked ? "☑ " : "☐ ";
+		} else if (token.ordered) {
+			const preserved = md.options?.preserveOrderedListMarkers
+				? md.getOrderedListMarker?.(item)
+				: undefined;
+			marker = preserved ?? `${startNumber + i}. `;
+		} else {
+			marker = UNORDERED_BULLETS[Math.min(depth, UNORDERED_BULLETS.length - 1)]!;
+		}
+
+		const firstPrefix = indent + md.theme.listBullet(marker) + (styleContext?.stylePrefix ?? "");
+		const continuationPrefix = indent + " ".repeat(visibleWidth(marker));
+		const itemWidth = Math.max(1, width - visibleWidth(firstPrefix));
+		let renderedAnyLine = false;
+
+		for (const itemToken of item.tokens ?? []) {
+			if (itemToken.type === "list") {
+				lines.push(...md.renderList(itemToken as Tokens.List, depth + 1, width, styleContext));
+				renderedAnyLine = true;
+				continue;
+			}
+			const itemLines = md.renderToken(itemToken, itemWidth, undefined, styleContext);
+			for (const line of itemLines) {
+				for (const wrappedLine of wrapTextWithAnsi(line, itemWidth)) {
+					const linePrefix = renderedAnyLine ? continuationPrefix : firstPrefix;
+					lines.push(linePrefix + wrappedLine);
+					renderedAnyLine = true;
+				}
+			}
+		}
+
+		if (!renderedAnyLine) {
+			lines.push(firstPrefix);
+		}
+		if (token.loose && !isLastItem) {
+			lines.push("");
+		}
+	}
+
+	return lines;
+}
+
+export function installMarkdownPatch(runtime: PatchRuntime): () => void {
+	const proto = Markdown.prototype as unknown as MarkdownInternals & { [SLOT_KEY]?: PatchSlot };
+	if (typeof proto.render !== "function" || typeof proto.renderToken !== "function") {
+		return () => {};
+	}
+
+	let slot = proto[SLOT_KEY];
+	if (!slot) {
+		slot = {
+			original: {
+				render: proto.render,
+				renderToken: proto.renderToken,
+				renderInlineTokens: proto.renderInlineTokens,
+				renderList: proto.renderList,
+				handleMouse: proto.handleMouse,
+			},
+		};
+		proto[SLOT_KEY] = slot;
+
+		proto.render = function (this: MarkdownInternals, width: number) {
+			if (slot!.handlers) return slot!.handlers.render.call(this, width);
+			return slot!.original.render.call(this, width);
+		};
+		proto.renderToken = function (this: MarkdownInternals, token, width, nextTokenType, styleContext) {
+			if (slot!.handlers) {
+				return slot!.handlers.renderToken.call(this, token, width, nextTokenType, styleContext);
+			}
+			return slot!.original.renderToken.call(this, token, width, nextTokenType, styleContext);
+		};
+		proto.renderInlineTokens = function (this: MarkdownInternals, tokens, styleContext) {
+			if (slot!.handlers) {
+				return slot!.handlers.renderInlineTokens.call(this, tokens, styleContext);
+			}
+			return slot!.original.renderInlineTokens.call(this, tokens, styleContext);
+		};
+		proto.renderList = function (this: MarkdownInternals, token, depth, width, styleContext) {
+			if (slot!.handlers) {
+				return slot!.handlers.renderList.call(this, token, depth, width, styleContext);
+			}
+			return slot!.original.renderList.call(this, token, depth, width, styleContext);
+		};
+		proto.handleMouse = function (this: MarkdownInternals, event: TuiMouseEvent) {
+			if (slot!.handlers) return slot!.handlers.handleMouse.call(this, event);
+			return slot!.original.handleMouse?.call(this, event);
+		};
+	}
+
+	const isFullscreen = runtime.isFullscreen ?? defaultIsFullscreen;
+	const copy = runtime.copy ?? copyToClipboard;
+	const requestRender = runtime.requestRender ?? (() => activeTui?.requestRender?.());
+	const notifyError =
+		runtime.notifyError ??
+		((msg: string) => activeCtx?.ui?.notify?.(msg, "error"));
+	const feedbackMs = runtime.feedbackMs ?? COPIED_FEEDBACK_MS;
+
+	const handlers: PatchHandlers = {
+		render(this: MarkdownInternals, width: number): string[] {
+			const depth = this[DEPTH_KEY] ?? 0;
+			// Child preview Markdown instances return raw lines with APC markers intact
+			// so the root Markdown collects hit coordinates for nested buttons too.
+			if (depth > 0) {
+				return slot!.original.render.call(this, width);
+			}
+
+			const config = runtime.getConfig();
+			const state = getRootState(this);
+			const full = isFullscreen();
+
+			if (state.version !== configVersion || (state.full !== undefined && state.full !== full)) {
+				state.version = configVersion;
+				state.full = full;
+				state.out = undefined;
+				this.invalidate();
+			} else {
+				state.full = full;
+			}
+
+			if (!config.enabled) {
+				state.out = undefined;
+				return slot!.original.render.call(this, width);
+			}
+
+			const raw = slot!.original.render.call(this, width);
+			const rKey = rawSetKey(state.rawBlocks);
+
+			if (
+				!state.out ||
+				state.out.raw !== raw ||
+				state.out.copiedBlockId !== state.copiedBlockId ||
+				state.out.rawKey !== rKey
+			) {
+				const stripped = stripMarkers(raw);
+				state.out = {
+					raw,
+					lines: stripped.lines,
+					hits: stripped.hits,
+					copiedBlockId: state.copiedBlockId,
+					rawKey: rKey,
+				};
+				// Prune stale block payloads from older streamed versions.
+				const liveIds = new Set(stripped.hits.map((h) => h.blockId));
+				for (const id of state.blocks.keys()) {
+					if (!liveIds.has(id) && !state.rawBlocks.has(id)) {
+						state.blocks.delete(id);
+					}
+				}
+			}
+
+			return state.out.lines;
+		},
+
+		renderToken(this: MarkdownInternals, token, width, nextTokenType, styleContext): string[] {
+			const config = runtime.getConfig();
+			if (!config.enabled) {
+				return slot!.original.renderToken.call(this, token, width, nextTokenType, styleContext);
+			}
+
+			if (token.type === "heading" && config.richProse) {
+				return renderRichHeading(this, token as Tokens.Heading, width, nextTokenType);
+			}
+
+			if (token.type === "code") {
+				const codeToken = token as Tokens.Code;
+				const lang = languageLabel(codeToken.lang).toLowerCase();
+				if (MERMAID_LANGS.has(lang)) {
+					return slot!.original.renderToken.call(this, token, width, nextTokenType, styleContext);
+				}
+
+				const depth = this[DEPTH_KEY] ?? 0;
+				const rootState = getRootState(this);
+				const blockId = idForToken(rootState, token);
+				const isMd = isMarkdownLang(codeToken.lang);
+				rootState.blocks.set(blockId, {
+					code: codeToken.text,
+					lang: codeToken.lang,
+					isMarkdown: isMd,
+				});
+
+				const full = isFullscreen();
+				const isCopied = rootState.copiedBlockId === blockId;
+				const innerWidth = width - 4;
+
+				const makeCopyButton = (): BoxButton => {
+					const label = isCopied ? "✓ copied" : "⧉ copy";
+					const styled = isCopied
+						? this.theme.heading(label)
+						: this.theme.codeBlockBorder(label);
+					return { blockId, action: "copy", label, styled };
+				};
+
+				const makeToggleButton = (showingPreview: boolean): BoxButton => {
+					const label = showingPreview ? "raw" : "preview";
+					const styled = this.theme.codeBlockBorder(label);
+					return { blockId, action: "toggle", label, styled };
+				};
+
+				if (isMd) {
+					const canPreview =
+						depth < config.maxMarkdownDepth && innerWidth >= config.minPreviewWidth;
+					const showPreview = canPreview && !rootState.rawBlocks.has(blockId);
+
+					const buttons: BoxButton[] = [];
+					if (full) {
+						if (canPreview) buttons.push(makeToggleButton(showPreview));
+						buttons.push(makeCopyButton());
+					}
+
+					if (showPreview) {
+						const child = new Markdown(
+							codeToken.text,
+							0,
+							0,
+							this.theme,
+							this.defaultTextStyle,
+							this.options,
+						) as unknown as MarkdownInternals;
+						child[DEPTH_KEY] = depth + 1;
+						child[ROOT_STATE_KEY] = rootState;
+
+						const renderedInner = child.render(innerWidth);
+						const card = renderMarkdownPreviewCard({
+							renderedLines: renderedInner,
+							width,
+							depth: depth + 1,
+							theme: this.theme,
+							buttons,
+						});
+						if (card) {
+							if (nextTokenType && nextTokenType !== "space") card.push("");
+							return card;
+						}
+					}
+
+					if (config.codeBoxes) {
+						const boxed = renderCodeBox({
+							code: codeToken.text,
+							lang: codeToken.lang,
+							width,
+							theme: this.theme,
+							buttons,
+							titleOverride: canPreview ? "markdown · raw" : languageLabel(codeToken.lang) || "markdown",
+						});
+						if (boxed) {
+							if (nextTokenType && nextTokenType !== "space") boxed.push("");
+							return boxed;
+						}
+					}
+
+					return slot!.original.renderToken.call(this, token, width, nextTokenType, styleContext);
+				}
+
+				if (config.codeBoxes) {
+					const buttons: BoxButton[] = full ? [makeCopyButton()] : [];
+					const boxed = renderCodeBox({
+						code: codeToken.text,
+						lang: codeToken.lang,
+						width,
+						theme: this.theme,
+						buttons,
+					});
+					if (boxed) {
+						if (nextTokenType && nextTokenType !== "space") boxed.push("");
+						return boxed;
+					}
+				}
+			}
+
+			return slot!.original.renderToken.call(this, token, width, nextTokenType, styleContext);
+		},
+
+		renderInlineTokens(this: MarkdownInternals, tokens, styleContext): string {
+			const config = runtime.getConfig();
+			if (
+				!config.enabled ||
+				!config.inlineCodePills ||
+				this.defaultTextStyle?.bgColor ||
+				!this.theme ||
+				typeof this.theme.code !== "function"
+			) {
+				return slot!.original.renderInlineTokens.call(this, tokens, styleContext);
+			}
+
+			const pillBg = runtime.getPillBgAnsi();
+			if (!pillBg) {
+				return slot!.original.renderInlineTokens.call(this, tokens, styleContext);
+			}
+
+			const origTheme = this.theme;
+			const origCode = origTheme.code.bind(origTheme);
+			this.theme = {
+				...origTheme,
+				code(text: string): string {
+					// Keep ANSI-bearing code spans (e.g. colored ASCII diagrams) untouched.
+					if (text.includes("\x1b")) return origCode(text);
+					return `${pillBg}${origCode(text)}\x1b[49m`;
+				},
+			};
+			try {
+				return slot!.original.renderInlineTokens.call(this, tokens, styleContext);
+			} finally {
+				this.theme = origTheme;
+			}
+		},
+
+		renderList(this: MarkdownInternals, token, depth, width, styleContext): string[] {
+			const config = runtime.getConfig();
+			if (!config.enabled || !config.richProse) {
+				return slot!.original.renderList.call(this, token, depth, width, styleContext);
+			}
+			return renderRichList(this, token, depth, width, styleContext);
+		},
+
+		handleMouse(this: MarkdownInternals, event: TuiMouseEvent): TuiMouseEventResult | undefined {
+			const config = runtime.getConfig();
+			if (config.enabled && event.type === "click" && event.button === "left") {
+				const state = getRootState(this);
+				const hit = state.out?.hits.find(
+					(h) => h.row === event.y && event.x >= h.start && event.x < h.end,
+				);
+				if (hit) {
+					const block = state.blocks.get(hit.blockId);
+					if (hit.action === "toggle") {
+						if (state.rawBlocks.has(hit.blockId)) {
+							state.rawBlocks.delete(hit.blockId);
+						} else {
+							state.rawBlocks.add(hit.blockId);
+						}
+						this.invalidate();
+						requestRender();
+						return { handled: true, render: true };
+					}
+					if (hit.action === "copy" && block) {
+						void Promise.resolve()
+							.then(() => copy(block.code))
+							.then(
+								() => {
+									if (state.copiedTimer) clearTimeout(state.copiedTimer);
+									state.copiedBlockId = hit.blockId;
+									this.invalidate();
+									requestRender();
+									state.copiedTimer = setTimeout(() => {
+										if (state.copiedBlockId !== hit.blockId) return;
+										state.copiedBlockId = undefined;
+										state.copiedTimer = undefined;
+										this.invalidate();
+										requestRender();
+									}, feedbackMs);
+								},
+								(err) => {
+									notifyError(
+										`Copy failed: ${err instanceof Error ? err.message : String(err)}`,
+									);
+								},
+							);
+						return { handled: true };
+					}
+				}
+			}
+			// Always chain to any underlying mouse handler (e.g. pi-cc-extensions tableCopy).
+			return slot!.original.handleMouse?.call(this, event);
+		},
+	};
+
+	slot.handlers = handlers;
+
+	return () => {
+		if (slot && slot.handlers === handlers) {
+			slot.handlers = undefined;
+		}
+	};
+}

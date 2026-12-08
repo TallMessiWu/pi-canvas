@@ -1,0 +1,272 @@
+import {
+	truncateToWidth,
+	visibleWidth,
+	wrapTextWithAnsi,
+	type MarkdownTheme,
+} from "@earendil-works/pi-tui";
+
+export const MIN_BOX_WIDTH = 16;
+
+export type ButtonAction = "copy" | "toggle";
+
+export interface BoxButton {
+	blockId: number;
+	action: ButtonAction;
+	label: string;
+	styled: string;
+}
+
+export interface Hit {
+	row: number;
+	start: number;
+	end: number;
+	blockId: number;
+	action: ButtonAction;
+}
+
+const MARKER_PREFIX = "\x1b_pi:mdr:";
+const MARKER_RE = /\x1b_pi:mdr:(\d+):(copy|toggle):(\d+)\x07/g;
+
+export function encodeButtonMarker(blockId: number, action: ButtonAction, visibleLen: number): string {
+	return `${MARKER_PREFIX}${blockId}:${action}:${visibleLen}\x07`;
+}
+
+export function stripMarkers(rawLines: string[]): { lines: string[]; hits: Hit[] } {
+	const lines: string[] = [];
+	const hits: Hit[] = [];
+
+	for (let row = 0; row < rawLines.length; row++) {
+		const raw = rawLines[row]!;
+		if (!raw.includes(MARKER_PREFIX)) {
+			lines.push(raw);
+			continue;
+		}
+
+		let cleaned = "";
+		let lastIndex = 0;
+		MARKER_RE.lastIndex = 0;
+		let match: RegExpExecArray | null;
+
+		while ((match = MARKER_RE.exec(raw)) !== null) {
+			cleaned += raw.slice(lastIndex, match.index);
+			const start = visibleWidth(cleaned);
+			const blockId = Number.parseInt(match[1]!, 10);
+			const action = match[2] as ButtonAction;
+			const len = Number.parseInt(match[3]!, 10);
+			if (Number.isFinite(blockId) && Number.isFinite(len) && len > 0) {
+				hits.push({ row, start, end: start + len, blockId, action });
+			}
+			lastIndex = match.index + match[0].length;
+		}
+
+		cleaned += raw.slice(lastIndex);
+		lines.push(cleaned);
+	}
+
+	return { lines, hits };
+}
+
+export function languageLabel(lang: string | undefined): string {
+	if (!lang) return "";
+	return lang.trim().split(/\s+/, 1)[0] ?? "";
+}
+
+function buildTopBorder(
+	width: number,
+	title: string,
+	buttons: BoxButton[],
+	border: (text: string) => string,
+	styleTitle: (text: string) => string,
+): string {
+	// Outer corners take 2 columns: "╭" + inner + "╮".
+	const innerSpan = Math.max(2, width - 2);
+
+	// Right-side buttons: "  btn1  btn2  ─"
+	let rightRendered = "";
+	let rightWidth = 0;
+	if (buttons.length > 0) {
+		const parts: string[] = [];
+		let totalBtnWidth = 0;
+		for (const btn of buttons) {
+			const w = visibleWidth(btn.label);
+			parts.push(`${encodeButtonMarker(btn.blockId, btn.action, w)}${btn.styled}`);
+			totalBtnWidth += w;
+		}
+		const gapCount = buttons.length - 1;
+		const candidateWidth = 1 + totalBtnWidth + gapCount * 2 + 1 + 1; // " " + btns + " " + "─"
+		if (candidateWidth + 4 <= innerSpan) {
+			rightRendered = ` ${parts.join("  ")} ${border("─")}`;
+			rightWidth = candidateWidth;
+		}
+	}
+
+	// Left-side title: "─ <title> "
+	let leftRendered = "";
+	let leftWidth = 0;
+	if (title.length > 0) {
+		const maxTitleWidth = innerSpan - rightWidth - 4; // room for "─ ", " ", and at least 1 fill dash
+		if (maxTitleWidth >= 3) {
+			const clipped =
+				visibleWidth(title) > maxTitleWidth
+					? truncateToWidth(title, maxTitleWidth, "…")
+					: title;
+			const clippedWidth = visibleWidth(clipped);
+			leftRendered = `${border("─")} ${styleTitle(clipped)} `;
+			leftWidth = 2 + clippedWidth + 1;
+		}
+	}
+
+	const fillCount = Math.max(0, innerSpan - leftWidth - rightWidth);
+	const line = `${border("╭")}${leftRendered}${border("─".repeat(fillCount))}${rightRendered}${border("╮")}`;
+	return visibleWidth(line) > width ? truncateToWidth(line, width, "") : line;
+}
+
+function padInteriorLine(
+	content: string,
+	innerWidth: number,
+	border: (text: string) => string,
+): string {
+	let safe = content;
+	const w = visibleWidth(safe);
+	if (w > innerWidth) {
+		safe = truncateToWidth(safe, innerWidth, "");
+	}
+	const pad = Math.max(0, innerWidth - visibleWidth(safe));
+	// Reset ANSI before right border so inner colors/backgrounds never bleed into frame borders.
+	return `${border("│")} ${safe}\x1b[0m${" ".repeat(pad)} ${border("│")}`;
+}
+
+export interface FrameOptions {
+	width: number;
+	title: string;
+	bodyLines: string[];
+	buttons: BoxButton[];
+	border: (text: string) => string;
+	styleTitle: (text: string) => string;
+	/** Add a subtle blank line at top/bottom inside the frame (great for Markdown preview cards). */
+	padVertical?: boolean;
+	/** Whether to wrap body lines to innerWidth (true for raw code; false for pre-wrapped Markdown). */
+	wrapBody?: boolean;
+}
+
+export function renderFrame(options: FrameOptions): string[] | undefined {
+	const {
+		width,
+		title,
+		bodyLines,
+		buttons,
+		border,
+		styleTitle,
+		padVertical = false,
+		wrapBody = false,
+	} = options;
+
+	if (width < MIN_BOX_WIDTH) return undefined;
+	const innerWidth = width - 4;
+	if (innerWidth < 4) return undefined;
+
+	const lines: string[] = [];
+	lines.push(buildTopBorder(width, title, buttons, border, styleTitle));
+
+	if (padVertical) {
+		lines.push(padInteriorLine("", innerWidth, border));
+	}
+
+	const sourceLines = bodyLines.length > 0 ? bodyLines : [""];
+	for (const rawLine of sourceLines) {
+		if (wrapBody) {
+			const wrapped = wrapTextWithAnsi(rawLine, innerWidth);
+			if (wrapped.length === 0) {
+				lines.push(padInteriorLine("", innerWidth, border));
+			} else {
+				for (const segment of wrapped) {
+					lines.push(padInteriorLine(segment, innerWidth, border));
+				}
+			}
+		} else {
+			lines.push(padInteriorLine(rawLine, innerWidth, border));
+		}
+	}
+
+	if (padVertical) {
+		lines.push(padInteriorLine("", innerWidth, border));
+	}
+
+	lines.push(border(`╰${"─".repeat(Math.max(0, width - 2))}╯`));
+	return lines;
+}
+
+export interface CodeBoxOptions {
+	code: string;
+	lang: string | undefined;
+	width: number;
+	theme: MarkdownTheme;
+	buttons: BoxButton[];
+	titleOverride?: string;
+}
+
+export function renderCodeBox(options: CodeBoxOptions): string[] | undefined {
+	const { code, lang, width, theme, buttons, titleOverride } = options;
+	if (width < MIN_BOX_WIDTH) return undefined;
+
+	const title = titleOverride ?? languageLabel(lang);
+	let highlighted: string[];
+	if (theme.highlightCode) {
+		try {
+			highlighted = theme.highlightCode(code, lang);
+		} catch {
+			highlighted = code.split("\n").map((l) => theme.codeBlock(l));
+		}
+	} else {
+		highlighted = code.split("\n").map((l) => theme.codeBlock(l));
+	}
+
+	return renderFrame({
+		width,
+		title,
+		bodyLines: highlighted,
+		buttons,
+		border: (t) => theme.codeBlockBorder(t),
+		styleTitle: (t) => theme.codeBlockBorder(t),
+		padVertical: false,
+		wrapBody: true,
+	});
+}
+
+export interface PreviewCardOptions {
+	renderedLines: string[];
+	width: number;
+	depth: number;
+	theme: MarkdownTheme;
+	buttons: BoxButton[];
+}
+
+export function renderMarkdownPreviewCard(options: PreviewCardOptions): string[] | undefined {
+	const { renderedLines, width, depth, theme, buttons } = options;
+	if (width < MIN_BOX_WIDTH) return undefined;
+
+	// Trim trailing empty lines from inner Markdown so vertical padding is balanced.
+	const trimmed = renderedLines.slice();
+	while (trimmed.length > 1 && trimmed[trimmed.length - 1]!.trim() === "") {
+		trimmed.pop();
+	}
+	while (trimmed.length > 1 && trimmed[0]!.trim() === "") {
+		trimmed.shift();
+	}
+
+	const title = depth <= 1 ? "markdown · preview" : `markdown · preview · L${depth}`;
+	const borderFn = (t: string) =>
+		typeof theme.quoteBorder === "function" ? theme.quoteBorder(t) : theme.codeBlockBorder(t);
+	const titleFn = (t: string) => theme.heading(t);
+
+	return renderFrame({
+		width,
+		title,
+		bodyLines: trimmed,
+		buttons,
+		border: borderFn,
+		styleTitle: titleFn,
+		padVertical: true,
+		wrapBody: false,
+	});
+}

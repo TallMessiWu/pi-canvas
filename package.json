@@ -1,0 +1,33 @@
+{
+  "name": "pi-markdown-render",
+  "version": "0.1.0",
+  "description": "Rich inline Markdown rendering for Pi TUI: clean headings and bullets, inline code pills, rounded code cards with click-to-copy, recursive markdown-block preview cards, and nested-fence repair",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "markdown",
+    "code-blocks",
+    "terminal",
+    "tui"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "test": "node --import ./scripts/pi-test-loader.mjs --test src/index.test.ts"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ],
+    "skills": [],
+    "prompts": [],
+    "themes": []
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  }
+}

@@ -1,0 +1,95 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+
+export interface MarkdownRenderConfig {
+	/** Master toggle for rich rendering (headings, bullets, code boxes, markdown previews). */
+	enabled: boolean;
+	/**
+	 * How many nested levels of ```markdown / ```md fenced blocks to render as preview cards.
+	 * - 0: do not expand ```markdown blocks (render them as normal syntax-highlighted code blocks)
+	 * - 1 (default): render reply Markdown + 1 level of ```markdown preview + code blocks inside it;
+	 *                a ```markdown block inside a ```markdown block stays a code block
+	 * - 2+: allow recursive ```markdown preview cards up to N levels (also bounded by minPreviewWidth)
+	 */
+	maxMarkdownDepth: number;
+	/** Replace ### / #### heading prefixes and - list markers with clean typography. */
+	richProse: boolean;
+	/** Render inline `code` spans with a subtle theme background pill. */
+	inlineCodePills: boolean;
+	/** Draw rounded boxes with language labels and copy buttons for fenced code blocks. */
+	codeBoxes: boolean;
+	/** Auto-repair mismatched nested fences inside ```markdown blocks before lexing. */
+	repairNestedFences: boolean;
+	/** Minimum inner content width required to render a nested markdown preview card. */
+	minPreviewWidth: number;
+}
+
+export const DEFAULT_CONFIG: Readonly<MarkdownRenderConfig> = Object.freeze({
+	enabled: true,
+	maxMarkdownDepth: 1,
+	richProse: true,
+	inlineCodePills: true,
+	codeBoxes: true,
+	repairNestedFences: true,
+	minPreviewWidth: 24,
+});
+
+export function getConfigPath(): string {
+	const agentDir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+	return join(agentDir, "pi-markdown-render.json");
+}
+
+function clampDepth(value: unknown, fallback: number): number {
+	if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+	return Math.max(0, Math.min(5, Math.floor(value)));
+}
+
+function clampWidth(value: unknown, fallback: number): number {
+	if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+	return Math.max(16, Math.min(80, Math.floor(value)));
+}
+
+export function normalizeConfig(raw: unknown): MarkdownRenderConfig {
+	const src = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+	return {
+		enabled: typeof src.enabled === "boolean" ? src.enabled : DEFAULT_CONFIG.enabled,
+		maxMarkdownDepth: clampDepth(src.maxMarkdownDepth, DEFAULT_CONFIG.maxMarkdownDepth),
+		richProse: typeof src.richProse === "boolean" ? src.richProse : DEFAULT_CONFIG.richProse,
+		inlineCodePills:
+			typeof src.inlineCodePills === "boolean" ? src.inlineCodePills : DEFAULT_CONFIG.inlineCodePills,
+		codeBoxes: typeof src.codeBoxes === "boolean" ? src.codeBoxes : DEFAULT_CONFIG.codeBoxes,
+		repairNestedFences:
+			typeof src.repairNestedFences === "boolean"
+				? src.repairNestedFences
+				: DEFAULT_CONFIG.repairNestedFences,
+		minPreviewWidth: clampWidth(src.minPreviewWidth, DEFAULT_CONFIG.minPreviewWidth),
+	};
+}
+
+export function loadConfig(configPath: string = getConfigPath()): MarkdownRenderConfig {
+	try {
+		if (!existsSync(configPath)) return { ...DEFAULT_CONFIG };
+		const parsed = JSON.parse(readFileSync(configPath, "utf8"));
+		return normalizeConfig(parsed);
+	} catch {
+		return { ...DEFAULT_CONFIG };
+	}
+}
+
+export function saveConfig(config: MarkdownRenderConfig, configPath: string = getConfigPath()): void {
+	const normalized = normalizeConfig(config);
+	mkdirSync(dirname(configPath), { recursive: true });
+	writeFileSync(configPath, `${JSON.stringify(normalized, null, 2)}\n`, "utf8");
+}
+
+export function formatConfigSummary(config: MarkdownRenderConfig): string {
+	return [
+		`render=${config.enabled ? "on" : "off"}`,
+		`depth=${config.maxMarkdownDepth}`,
+		`prose=${config.richProse ? "on" : "off"}`,
+		`pills=${config.inlineCodePills ? "on" : "off"}`,
+		`boxes=${config.codeBoxes ? "on" : "off"}`,
+		`repair=${config.repairNestedFences ? "on" : "off"}`,
+	].join(" · ");
+}
