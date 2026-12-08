@@ -155,6 +155,9 @@ interface PatchSlot {
 export interface PatchRuntime {
 	getConfig: () => MarkdownRenderConfig;
 	getPillBgAnsi: () => string;
+	/** Optional theme-aware stylers for secondary UI text (code box titles, buttons, H4 marker) and copy feedback. */
+	styleMuted?: (text: string, mdTheme: MarkdownTheme) => string;
+	styleSuccess?: (text: string, mdTheme: MarkdownTheme) => string;
 	/** When true, only style transcript Markdown components (which carry options.transform) and their recursive preview children, leaving dialog/popup Markdown widgets untouched. */
 	onlyTranscriptMarkdown?: boolean;
 	isFullscreen?: () => boolean;
@@ -186,14 +189,46 @@ export function defaultIsFullscreen(): boolean {
 	return activeTui === undefined || activeTui instanceof TuiAltScreen;
 }
 
+function isEffectiveBgAnsi(ansi: string | undefined): ansi is string {
+	return Boolean(ansi) && ansi !== "\x1b[49m" && ansi !== "\x1b[0m";
+}
+
 export function defaultPillBgAnsi(): string {
 	const theme = activeCtx?.ui?.theme;
 	if (!theme) return "";
 	try {
-		return theme.getBgAnsi("toolPendingBg") || theme.getBgAnsi("userMessageBg") || "";
+		const pending = theme.getBgAnsi("toolPendingBg");
+		if (isEffectiveBgAnsi(pending)) return pending;
+		const userBg = theme.getBgAnsi("userMessageBg");
+		if (isEffectiveBgAnsi(userBg)) return userBg;
+		return "";
 	} catch {
 		return "";
 	}
+}
+
+export function defaultStyleMuted(text: string, mdTheme: MarkdownTheme): string {
+	const theme = activeCtx?.ui?.theme;
+	if (theme) {
+		try {
+			return theme.fg("muted", text);
+		} catch {
+			// Fall back to MarkdownTheme quote color below.
+		}
+	}
+	return typeof mdTheme.quote === "function" ? mdTheme.quote(text) : mdTheme.codeBlockBorder(text);
+}
+
+export function defaultStyleSuccess(text: string, mdTheme: MarkdownTheme): string {
+	const theme = activeCtx?.ui?.theme;
+	if (theme) {
+		try {
+			return theme.fg("success", text);
+		} catch {
+			// Fall back to MarkdownTheme heading color below.
+		}
+	}
+	return mdTheme.heading(text);
 }
 
 function getRootState(md: MarkdownInternals): RootState {
@@ -241,6 +276,7 @@ function renderRichHeading(
 	token: Tokens.Heading,
 	width: number,
 	nextTokenType: string | undefined,
+	styleMuted: (text: string, mdTheme: MarkdownTheme) => string,
 ): string[] {
 	const depth = token.depth;
 	const headingStyleFn =
@@ -269,9 +305,7 @@ function renderRichHeading(
 				? md.theme.heading(md.theme.bold("▌ "))
 				: depth === 3
 					? md.theme.heading("▎ ")
-					: typeof md.theme.quoteBorder === "function"
-						? md.theme.quoteBorder("▸ ")
-						: md.theme.heading("▸ ");
+					: styleMuted("▸ ", md.theme);
 		const prefixWidth = visibleWidth(prefix);
 		const wrapped = wrapRichAnsi(headingText, Math.max(1, width - prefixWidth));
 		const cont = " ".repeat(prefixWidth);
@@ -404,6 +438,8 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 	}
 
 	const onlyTranscript = runtime.onlyTranscriptMarkdown === true;
+	const styleMuted = runtime.styleMuted ?? defaultStyleMuted;
+	const styleSuccess = runtime.styleSuccess ?? defaultStyleSuccess;
 	const isFullscreen = runtime.isFullscreen ?? defaultIsFullscreen;
 	const copy = runtime.copy ?? copyToClipboard;
 	const requestRender = runtime.requestRender ?? (() => activeTui?.requestRender?.());
@@ -479,7 +515,7 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 			}
 
 			if (token.type === "heading" && config.richProse) {
-				return renderRichHeading(this, token as Tokens.Heading, width, nextTokenType);
+				return renderRichHeading(this, token as Tokens.Heading, width, nextTokenType, styleMuted);
 			}
 
 			if (
@@ -524,18 +560,20 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 				const full = isFullscreen();
 				const isCopied = rootState.copiedBlockId === blockId;
 				const innerWidth = width - 4;
+				const preserveOuterBg = Boolean(this.defaultTextStyle?.bgColor);
+				const styleCodeTitle = (t: string) => styleMuted(t, this.theme);
 
 				const makeCopyButton = (): BoxButton => {
 					const label = isCopied ? "✓ copied" : "⧉ copy";
 					const styled = isCopied
-						? this.theme.heading(label)
-						: this.theme.codeBlockBorder(label);
+						? styleSuccess(label, this.theme)
+						: styleMuted(label, this.theme);
 					return { blockId, action: "copy", label, styled };
 				};
 
 				const makeToggleButton = (showingPreview: boolean): BoxButton => {
 					const label = showingPreview ? "raw" : "preview";
-					const styled = this.theme.codeBlockBorder(label);
+					const styled = styleMuted(label, this.theme);
 					return { blockId, action: "toggle", label, styled };
 				};
 
@@ -576,6 +614,7 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 							depth: depth + 1,
 							theme: this.theme,
 							buttons,
+							preserveOuterBg,
 						});
 						if (card) {
 							if (nextTokenType && nextTokenType !== "space") card.push("");
@@ -591,6 +630,8 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 							theme: this.theme,
 							buttons,
 							titleOverride: "markdown",
+							styleTitle: styleCodeTitle,
+							preserveOuterBg,
 						});
 						if (boxed) {
 							if (nextTokenType && nextTokenType !== "space") boxed.push("");
@@ -609,6 +650,8 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 						width,
 						theme: this.theme,
 						buttons,
+						styleTitle: styleCodeTitle,
+						preserveOuterBg,
 					});
 					if (boxed) {
 						if (nextTokenType && nextTokenType !== "space") boxed.push("");

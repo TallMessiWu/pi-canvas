@@ -493,4 +493,53 @@ test("onlyTranscriptMarkdown leaves dialog/popup Markdown untouched while stylin
 	}
 });
 
+test("code box headers/buttons use muted/success theme tokens and preserve outer message background", async () => {
+	const config: MarkdownRenderConfig = { ...DEFAULT_CONFIG, maxMarkdownDepth: 1 };
+	const mutedAnsi = "\x1b[38;2;146;158;171m";
+	const successAnsi = "\x1b[38;2;55;179;74m";
+	const uninstall = installMarkdownPatch({
+		getConfig: () => config,
+		getPillBgAnsi: () => "",
+		styleMuted: (t) => `${mutedAnsi}${t}\x1b[39m`,
+		styleSuccess: (t) => `${successAnsi}${t}\x1b[39m`,
+		isFullscreen: () => true,
+		copy: async () => {},
+		requestRender: () => {},
+		feedbackMs: 50,
+	});
+	try {
+		bumpRenderVersion();
+		const src = ["#### 小节", "", "```python", "x = 1", "```"].join("\n");
+		const md = new Markdown(src, 0, 0, createTestTheme(), {
+			bgColor: (t) => `\x1b[48;2;214;225;241m${t}\x1b[49m`,
+		}) as Markdown & {
+			handleMouse?: (e: TuiMouseEvent) => { handled?: boolean; render?: boolean } | undefined;
+		};
+
+		const lines = md.render(60);
+		const joined = lines.join("\n");
+		assert.ok(joined.includes(`${mutedAnsi}▸ \x1b[39m`), "H4 marker should use muted text token");
+		assert.ok(joined.includes(`${mutedAnsi}python\x1b[39m`), "code box title should use muted text token");
+		assert.ok(joined.includes(`${mutedAnsi}⧉ copy\x1b[39m`), "copy button should use muted text token");
+		assert.ok(!joined.includes("\x1b[0m"), "box interior must not emit full SGR reset when outer bg is set");
+		for (const line of lines) {
+			const inner = line.slice("\x1b[48;2;214;225;241m".length, -"\x1b[49m".length);
+			assert.ok(!inner.includes("\x1b[49m"), `box interior must not reset outer bg: ${JSON.stringify(line)}`);
+		}
+
+		// Clicking copy switches label to success token.
+		const plainLines = plain(lines);
+		const headerRow = plainLines.findIndex((l) => l.includes("python") && l.includes("⧉ copy"));
+		const copyCol = visibleWidth(plainLines[headerRow]!.slice(0, plainLines[headerRow]!.indexOf("⧉ copy")));
+		md.handleMouse?.({ type: "press", button: "left", x: copyCol, y: headerRow } as TuiMouseEvent);
+		md.handleMouse?.({ type: "click", button: "left", x: copyCol, y: headerRow } as TuiMouseEvent);
+		await new Promise((r) => setTimeout(r, 10));
+
+		const afterCopy = md.render(60).join("\n");
+		assert.ok(afterCopy.includes(`${successAnsi}✓ copied\x1b[39m`), "copied feedback should use success token");
+	} finally {
+		uninstall();
+	}
+});
+
 

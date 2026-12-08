@@ -125,6 +125,7 @@ function padInteriorLine(
 	content: string,
 	innerWidth: number,
 	border: (text: string) => string,
+	preserveOuterBg: boolean,
 ): string {
 	let safe = content;
 	const w = visibleWidth(safe);
@@ -132,8 +133,9 @@ function padInteriorLine(
 		safe = truncateToWidth(safe, innerWidth, "");
 	}
 	const pad = Math.max(0, innerWidth - visibleWidth(safe));
-	// Reset ANSI before right border so inner colors/backgrounds never bleed into frame borders.
-	return `${border("│")} ${safe}\x1b[0m${" ".repeat(pad)} ${border("│")}`;
+	// Reset inner styles before padding/right border without nuking an enclosing message background.
+	const reset = preserveOuterBg ? "\x1b[39;22;23;24;29m" : "\x1b[39;49;22;23;24;29m";
+	return `${border("│")} ${safe}${reset}${" ".repeat(pad)} ${border("│")}`;
 }
 
 export interface FrameOptions {
@@ -147,6 +149,8 @@ export interface FrameOptions {
 	padVertical?: boolean;
 	/** Whether to wrap body lines to innerWidth (true for raw code; false for pre-wrapped Markdown). */
 	wrapBody?: boolean;
+	/** Keep enclosing background (e.g. userMessageBg) intact across padding and right border. */
+	preserveOuterBg?: boolean;
 }
 
 export function renderFrame(options: FrameOptions): string[] | undefined {
@@ -159,6 +163,7 @@ export function renderFrame(options: FrameOptions): string[] | undefined {
 		styleTitle,
 		padVertical = false,
 		wrapBody = false,
+		preserveOuterBg = false,
 	} = options;
 
 	if (width < MIN_BOX_WIDTH) return undefined;
@@ -169,7 +174,7 @@ export function renderFrame(options: FrameOptions): string[] | undefined {
 	lines.push(buildTopBorder(width, title, buttons, border, styleTitle));
 
 	if (padVertical) {
-		lines.push(padInteriorLine("", innerWidth, border));
+		lines.push(padInteriorLine("", innerWidth, border, preserveOuterBg));
 	}
 
 	const sourceLines = bodyLines.length > 0 ? bodyLines : [""];
@@ -177,19 +182,19 @@ export function renderFrame(options: FrameOptions): string[] | undefined {
 		if (wrapBody) {
 			const wrapped = wrapTextWithAnsi(rawLine, innerWidth);
 			if (wrapped.length === 0) {
-				lines.push(padInteriorLine("", innerWidth, border));
+				lines.push(padInteriorLine("", innerWidth, border, preserveOuterBg));
 			} else {
 				for (const segment of wrapped) {
-					lines.push(padInteriorLine(segment, innerWidth, border));
+					lines.push(padInteriorLine(segment, innerWidth, border, preserveOuterBg));
 				}
 			}
 		} else {
-			lines.push(padInteriorLine(rawLine, innerWidth, border));
+			lines.push(padInteriorLine(rawLine, innerWidth, border, preserveOuterBg));
 		}
 	}
 
 	if (padVertical) {
-		lines.push(padInteriorLine("", innerWidth, border));
+		lines.push(padInteriorLine("", innerWidth, border, preserveOuterBg));
 	}
 
 	lines.push(border(`╰${"─".repeat(Math.max(0, width - 2))}╯`));
@@ -203,10 +208,21 @@ export interface CodeBoxOptions {
 	theme: MarkdownTheme;
 	buttons: BoxButton[];
 	titleOverride?: string;
+	styleTitle?: (text: string) => string;
+	preserveOuterBg?: boolean;
 }
 
 export function renderCodeBox(options: CodeBoxOptions): string[] | undefined {
-	const { code, lang, width, theme, buttons, titleOverride } = options;
+	const {
+		code,
+		lang,
+		width,
+		theme,
+		buttons,
+		titleOverride,
+		styleTitle,
+		preserveOuterBg = false,
+	} = options;
 	if (width < MIN_BOX_WIDTH) return undefined;
 
 	const title = titleOverride ?? languageLabel(lang);
@@ -221,15 +237,20 @@ export function renderCodeBox(options: CodeBoxOptions): string[] | undefined {
 		highlighted = code.split("\n").map((l) => theme.codeBlock(l));
 	}
 
+	const titleFn =
+		styleTitle ??
+		((t: string) => (typeof theme.quote === "function" ? theme.quote(t) : theme.codeBlockBorder(t)));
+
 	return renderFrame({
 		width,
 		title,
 		bodyLines: highlighted,
 		buttons,
 		border: (t) => theme.codeBlockBorder(t),
-		styleTitle: (t) => theme.codeBlockBorder(t),
+		styleTitle: titleFn,
 		padVertical: false,
 		wrapBody: true,
+		preserveOuterBg,
 	});
 }
 
@@ -239,10 +260,11 @@ export interface PreviewCardOptions {
 	depth: number;
 	theme: MarkdownTheme;
 	buttons: BoxButton[];
+	preserveOuterBg?: boolean;
 }
 
 export function renderMarkdownPreviewCard(options: PreviewCardOptions): string[] | undefined {
-	const { renderedLines, width, depth, theme, buttons } = options;
+	const { renderedLines, width, theme, buttons, preserveOuterBg = false } = options;
 	if (width < MIN_BOX_WIDTH) return undefined;
 
 	// Trim trailing empty lines from inner Markdown so vertical padding is balanced.
@@ -268,5 +290,6 @@ export function renderMarkdownPreviewCard(options: PreviewCardOptions): string[]
 		styleTitle: titleFn,
 		padVertical: true,
 		wrapBody: false,
+		preserveOuterBg,
 	});
 }
