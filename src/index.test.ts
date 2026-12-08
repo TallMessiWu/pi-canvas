@@ -12,6 +12,8 @@ import {
 } from "@earendil-works/pi-tui";
 import { DEFAULT_CONFIG, loadConfig, saveConfig, type MarkdownRenderConfig } from "./config.ts";
 import { repairNestedFences } from "./fence-repair.ts";
+import { preprocessMarkdownMath, renderEnhancedLatex } from "./math.ts";
+import { stripRedundantMermaidWarnings } from "./mermaid.ts";
 import { bumpRenderVersion, installMarkdownPatch } from "./patch.ts";
 
 function createTestTheme(): MarkdownTheme {
@@ -542,4 +544,383 @@ test("code box headers/buttons use muted/success theme tokens and preserve outer
 	}
 });
 
+test("mermaid renders top-level, dialect fences, gantt, lists, nested markdown cards, and auto-reflows wide LR to TD", async () => {
+	const config: MarkdownRenderConfig = { ...DEFAULT_CONFIG, maxMarkdownDepth: 1 };
+	const copied: string[] = [];
+	const uninstall = installMarkdownPatch({
+		getConfig: () => config,
+		getPillBgAnsi: () => "\x1b[48;2;28;32;51m",
+		isFullscreen: () => true,
+		copy: async (text) => {
+			copied.push(text);
+		},
+		requestRender: () => {},
+		feedbackMs: 50,
+	});
+	try {
+		bumpRenderVersion();
+		const src = [
+			"```mermaid",
+			"flowchart LR",
+			"  A[API Gateway] --> B[Auth Service] --> C[Order Service] --> D[Inventory DB] --> E[Audit Log]",
+			"```",
+			"",
+			"```sequenceDiagram",
+			"  Alice->>Bob: Hello",
+			"  Bob-->>Alice: Hi",
+			"```",
+			"",
+			"```gantt",
+			"  title Sprint Plan",
+			"  section Core",
+			"  Parser :done, 2026-01-01, 4d",
+			"  Renderer :active, 2026-01-05, 6d",
+			"```",
+			"",
+			"1. 列表中的图表：",
+			"",
+			"   ```pie",
+			'     title Quota',
+			'     "GPU" : 70',
+			'     "CPU" : 30',
+			"   ```",
+			"",
+			"````markdown",
+			"#### 嵌套预览卡片中的状态图",
+			"",
+			"```stateDiagram-v2",
+			"  [*] --> Ready",
+			"  Ready --> Done",
+			"```",
+			"````",
+		].join("\n");
 
+		const md = new Markdown(src, 0, 0, createTestTheme()) as Markdown & {
+			handleMouse?: (e: TuiMouseEvent) => { handled?: boolean; render?: boolean } | undefined;
+		};
+
+		// At width 64, the long horizontal LR flowchart should auto-reflow to TD.
+		const rendered = md.render(64);
+		const plainLines = plain(rendered);
+		const text = plainLines.join("\n");
+
+		assert.ok(text.includes("mermaid (TD)"), `expected wide LR flowchart to auto-reflow to TD:\n${text}`);
+		assert.ok(text.includes("API Gateway") && text.includes("Audit Log"));
+		assert.ok(text.includes("Alice") && text.includes("Bob") && text.includes("Hello"), "dialect fence sequenceDiagram should render");
+		assert.ok(text.includes("Sprint Plan") && text.includes("Parser") && text.includes("Renderer"), "gantt fence should render as Unicode bar chart");
+		assert.ok(text.includes("▓") || text.includes("█"), "gantt should draw Unicode bars");
+		assert.ok(text.includes("Quota") && text.includes("GPU"), "pie chart inside list should render");
+		assert.ok(text.includes("Ready") && text.includes("Done"), "stateDiagram-v2 inside ```markdown card should render");
+		assert.ok(!text.includes("Ready --> Done"), "stateDiagram-v2 inside ```markdown card should be rendered, not raw source");
+
+		// Clicking raw/diagram toggle on the first mermaid card switches between source and diagram.
+		const mermaidRow = plainLines.findIndex(
+			(l) => l.includes("mermaid (TD)") && l.includes("raw") && l.includes("⧉ copy"),
+		);
+		assert.ok(mermaidRow >= 0);
+		const rawCol = visibleWidth(plainLines[mermaidRow]!.slice(0, plainLines[mermaidRow]!.indexOf("raw")));
+		const copyCol = visibleWidth(plainLines[mermaidRow]!.slice(0, plainLines[mermaidRow]!.indexOf("⧉ copy")));
+
+		md.handleMouse?.({ type: "press", button: "left", x: copyCol, y: mermaidRow } as TuiMouseEvent);
+		md.handleMouse?.({ type: "click", button: "left", x: copyCol, y: mermaidRow } as TuiMouseEvent);
+		await new Promise((r) => setTimeout(r, 10));
+		assert.ok(copied.at(-1)?.includes("flowchart LR"), "copy should copy original Mermaid source");
+
+		md.handleMouse?.({ type: "press", button: "left", x: rawCol, y: mermaidRow } as TuiMouseEvent);
+		md.handleMouse?.({ type: "click", button: "left", x: rawCol, y: mermaidRow } as TuiMouseEvent);
+		const afterRaw = plain(md.render(64));
+		assert.ok(afterRaw.join("\n").includes("flowchart LR"), "raw view should display original source");
+		const diagramRow = afterRaw.findIndex((l) => l.includes("╭─ mermaid ") && l.includes("diagram"));
+		assert.ok(diagramRow >= 0, "raw view header should expose diagram toggle button");
+
+		const diagramCol = visibleWidth(
+			afterRaw[diagramRow]!.slice(0, afterRaw[diagramRow]!.indexOf("diagram")),
+		);
+		md.handleMouse?.({ type: "press", button: "left", x: diagramCol, y: diagramRow } as TuiMouseEvent);
+		md.handleMouse?.({ type: "click", button: "left", x: diagramCol, y: diagramRow } as TuiMouseEvent);
+		const afterBack = plain(md.render(64)).join("\n");
+		assert.ok(afterBack.includes("mermaid (TD)"), "toggling back should restore rendered diagram");
+
+		// Width safety across narrow and wide viewports.
+		for (const width of [20, 32, 48, 64, 80, 110]) {
+			const lines = md.render(width);
+			for (const line of lines) {
+				assert.ok(
+					visibleWidth(line) <= width,
+					`mermaid line width ${visibleWidth(line)} exceeded viewport ${width}: ${stripTerminalSequences(line)}`,
+				);
+			}
+		}
+	} finally {
+		uninstall();
+	}
+});
+
+test("mermaid preserves outer message background and protects pre-rendered plain diagrams from pillBg", () => {
+	const config: MarkdownRenderConfig = { ...DEFAULT_CONFIG };
+	const pillBg = "\x1b[48;2;28;32;51m";
+	const outerBg = "\x1b[48;2;214;225;241m";
+	const uninstall = installMarkdownPatch({
+		getConfig: () => config,
+		getPillBgAnsi: () => pillBg,
+		isFullscreen: () => true,
+	});
+	try {
+		bumpRenderVersion();
+		const md = new Markdown(
+			["```mermaid", "flowchart TD", "  A[Start] --> B[End]", "```"].join("\n"),
+			0,
+			0,
+			createTestTheme(),
+			{
+				bgColor: (t) => `${outerBg}${t}\x1b[49m`,
+			},
+		);
+		const lines = md.render(60);
+		assert.ok(!lines.join("\n").includes("\x1b[0m"), "mermaid diagram must not emit full SGR reset under outer bg");
+		for (const line of lines) {
+			const inner = line.slice(outerBg.length, -"\x1b[49m".length);
+			assert.ok(!inner.includes("\x1b[49m"), `mermaid interior must not reset outer bg: ${JSON.stringify(line)}`);
+		}
+
+		// Pre-rendered plain box-drawing paragraph (e.g. pi-cc-extensions grok-mermaid) must not get inline code pills.
+		const preRenderedPlain = [
+			"`┌───────┐     ┌─────┐`  ",
+			"`│ Start │ ──► │ End │`  ",
+			"`└───────┘     └─────┘`",
+		].join("\n");
+		const plainMd = new Markdown(preRenderedPlain, 0, 0, createTestTheme());
+		const plainRendered = plainMd.render(60);
+		assert.ok(
+			!plainRendered.join("\n").includes(pillBg),
+			"pre-rendered diagram lines must not receive inlineCodePills background",
+		);
+		assert.ok(plain(plainRendered).join("\n").includes("│ Start │ ──► │ End │"));
+	} finally {
+		uninstall();
+	}
+});
+
+test("stripRedundantMermaidWarnings removes stale Pi fallback warnings after fences when diagram is renderable", () => {
+	// Matches exact format emitted by Pi's mermaidMarkdownTransformer:
+	// `${token.raw}\n${codeSpan(styledWarning)}  \n` (blank line between closing fence and warning).
+	const input = [
+		"```mermaid",
+		"flowchart LR",
+		"  A[API Gateway] --> B[Auth Service] --> C[Order Service] --> D[Audit Log]",
+		"```",
+		"",
+		"`\x1b[33mMermaid diagram not rendered: needs 96 columns, 64 available\x1b[39m`  ",
+		"",
+		"后续正文。",
+	].join("\n");
+
+	const cleaned = stripRedundantMermaidWarnings(input, 64);
+	assert.ok(!cleaned.includes("Mermaid diagram not rendered"), "stale warning should be stripped");
+	assert.ok(cleaned.includes("```mermaid") && cleaned.includes("后续正文。"));
+
+	// Keep warning if the preceding diagram genuinely cannot be parsed/rendered.
+	const broken = [
+		"```mermaid",
+		"not_a_real_diagram ???",
+		"```",
+		"",
+		"`Mermaid diagram not rendered: syntax error`  ",
+	].join("\n");
+	assert.equal(stripRedundantMermaidWarnings(broken, 64), broken);
+});
+
+test("enhanced LaTeX normalizes extended commands, spaced inline math, mid-paragraph blocks, wide fallback, and fenced math cards", async () => {
+	const config: MarkdownRenderConfig = { ...DEFAULT_CONFIG, maxMarkdownDepth: 1 };
+	const copied: string[] = [];
+	const uninstall = installMarkdownPatch({
+		getConfig: () => config,
+		getPillBgAnsi: () => "\x1b[48;2;28;32;51m",
+		isFullscreen: () => true,
+		copy: async (text) => {
+			copied.push(text);
+		},
+		requestRender: () => {},
+		feedbackMs: 50,
+	});
+	try {
+		bumpRenderVersion();
+
+		// Unit checks on renderEnhancedLatex for extended commands & unknown macro fallback.
+		const extInline = renderEnhancedLatex(
+			String.raw`\mathbb{E}[X] \coloneqq \sum_{k=0}^{n} {n \choose k} p^k \implies \textcolor{red}{f(x)} \xrightarrow{n\to\infty} \mathbb{1}_{A}`,
+			{ display: false },
+		);
+		assert.ok(extInline && !extInline.is2D);
+		assert.ok(extInline.text.includes("𝔼") && extInline.text.includes("≔") && extInline.text.includes("⇒"));
+		assert.ok(extInline.text.includes("𝟙"));
+		assert.ok(!extInline.text.includes("\\implies") && !extInline.text.includes("\\textcolor"));
+
+		const withTagAndBreak = renderEnhancedLatex(
+			String.raw`\begin{dcases} {a \over b}, & x > 0 \\[4pt] 0, & x \le 0 \end{dcases} \tag{1} \label{eq:one}`,
+			{ display: true, maxWidth: 80 },
+		);
+		assert.ok(withTagAndBreak && withTagAndBreak.text.length > 0);
+		assert.ok(withTagAndBreak.text.includes("(1)"));
+		assert.ok(!withTagAndBreak.text.includes("\\tag") && !withTagAndBreak.text.includes("\\label"));
+
+		const unknownMacro = renderEnhancedLatex(String.raw`\myCustomOp(x) + \alpha`, { display: false });
+		assert.ok(unknownMacro && unknownMacro.text.includes("α") && unknownMacro.text.includes("myCustomOp"));
+
+		// preprocessMarkdownMath normalizes spaced inline math & mid-paragraph blocks, while sparing currency & code.
+		const rawMd = [
+			"价格在 $ 50 到 $ 100 之间，但变量 $ x $ 与 $ x + y = z $ 是公式，行内代码 `$ a + b $` 保持原样。",
+			"",
+			"段内块级公式：$$",
+			String.raw`\mathcal{L}(\theta) \triangleq \mathbb{E}_{x \sim p}\left[\frac{a + b + c + d}{e + f + g + h}\right] \tag{2}`,
+			"$$",
+			"",
+			"```math",
+			"$$",
+			String.raw`\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}`,
+			"$$",
+			"```",
+			"",
+			"| 指标 | 公式 |",
+			"| --- | --- |",
+			String.raw`| 注意力 | $\text{softmax}\left(\frac{QK^\top}{\sqrt{d_k}}\right)V$ |`,
+		].join("\n");
+
+		const preprocessed = preprocessMarkdownMath(rawMd);
+		assert.ok(preprocessed.includes("$ 50 到 $ 100"), "currency must not be turned into math");
+		assert.ok(preprocessed.includes("`$ a + b $`"), "inline code must not be modified");
+		assert.ok(preprocessed.includes("$x$") && preprocessed.includes("$x + y = z$"), "spaced inline math normalized");
+
+		const md = new Markdown(preprocessed, 0, 0, createTestTheme()) as Markdown & {
+			handleMouse?: (e: TuiMouseEvent) => { handled?: boolean; render?: boolean } | undefined;
+		};
+		const rendered80 = plain(md.render(80));
+		const text80 = rendered80.join("\n");
+
+		assert.ok(text80.includes("$ 50 到 $ 100"), "currency preserved in rendered output");
+		assert.ok(text80.includes("≜") && text80.includes("𝔼") && text80.includes("(2)"), "display formula rendered");
+		assert.ok(!text80.includes("\\triangleq") && !text80.includes("\\mathbb{E}"));
+		assert.ok(text80.includes("╭─ math "), "fenced math block renders as preview card");
+		assert.ok(text80.includes("∫") && text80.includes("∞") && text80.includes("π"), "fenced math renders symbols");
+		assert.ok(!text80.includes("$$"), "outer $$ inside fenced math should be stripped in preview");
+		assert.ok(text80.includes("softmax") && text80.includes("√"), "table inline math should render");
+
+		// Clicking raw/preview toggle & copy on fenced math card (at active width 80).
+		const mathRow = rendered80.findIndex(
+			(l) => l.includes("╭─ math ") && l.includes("raw") && l.includes("⧉ copy"),
+		);
+		assert.ok(mathRow >= 0);
+		const rawCol = visibleWidth(rendered80[mathRow]!.slice(0, rendered80[mathRow]!.indexOf("raw")));
+		const copyCol = visibleWidth(rendered80[mathRow]!.slice(0, rendered80[mathRow]!.indexOf("⧉ copy")));
+
+		md.handleMouse?.({ type: "press", button: "left", x: copyCol, y: mathRow } as TuiMouseEvent);
+		md.handleMouse?.({ type: "click", button: "left", x: copyCol, y: mathRow } as TuiMouseEvent);
+		await new Promise((r) => setTimeout(r, 10));
+		assert.ok(copied.at(-1)?.includes("\\int_0^\\infty"), "math card copy should copy original TeX");
+
+		md.handleMouse?.({ type: "press", button: "left", x: rawCol, y: mathRow } as TuiMouseEvent);
+		md.handleMouse?.({ type: "click", button: "left", x: rawCol, y: mathRow } as TuiMouseEvent);
+		const afterRaw = plain(md.render(80)).join("\n");
+		assert.ok(afterRaw.includes("\\int_0^\\infty") && afterRaw.includes("preview"));
+
+		// Narrow width: wide 2D display formula degrades cleanly to compact wrapped Unicode instead of raw LaTeX.
+		const narrowLines = md.render(34);
+		const narrowText = plain(narrowLines).join("\n");
+		assert.ok(narrowText.includes("≜") && !narrowText.includes("\\triangleq"), "narrow viewport should still render math");
+		for (const line of narrowLines) {
+			assert.ok(visibleWidth(line) <= 34, `math narrow line exceeded 34 cols: ${stripTerminalSequences(line)}`);
+		}
+	} finally {
+		uninstall();
+	}
+});
+
+test("GitHub callouts and safe inline HTML render cleanly without touching inline code", () => {
+	const config: MarkdownRenderConfig = { ...DEFAULT_CONFIG };
+	const pillBg = "\x1b[48;2;28;32;51m";
+	const semanticCalls: string[] = [];
+	const uninstall = installMarkdownPatch({
+		getConfig: () => config,
+		getPillBgAnsi: () => pillBg,
+		styleSemantic: (color, text) => {
+			semanticCalls.push(color);
+			return `\x1b[36m${text}\x1b[39m`;
+		},
+		isFullscreen: () => true,
+	});
+	try {
+		bumpRenderVersion();
+		const src = [
+			"> [!TIP]",
+			"> 按 <kbd>Ctrl+C</kbd> 取消，水分子是 H<sub>2</sub>O，面积是 x<sup>2</sup>。<br>第二行含行内代码 `<br>`。",
+			"",
+			"> [!CAUTION]",
+			"> **危险操作**：删除前请备份。",
+		].join("\n");
+
+		const md = new Markdown(src, 0, 0, createTestTheme());
+		const lines = md.render(72);
+		const text = plain(lines).join("\n");
+		const rawAnsi = lines.join("\n");
+
+		assert.ok(text.includes("┃") && text.includes("Tip"), "TIP callout should render thick bar and label");
+		assert.ok(text.includes("Caution"), "CAUTION callout should render label");
+		assert.ok(!text.includes("[!TIP]") && !text.includes("[!CAUTION]"), "raw callout markers should be stripped");
+		assert.ok(!text.includes("<kbd>") && text.includes("Ctrl+C") && rawAnsi.includes(pillBg), "<kbd> should render as styled code pill");
+		assert.ok(text.includes("H₂O"), "<sub>2</sub> should render as Unicode subscript");
+		assert.ok(text.includes("x²"), "<sup>2</sup> should render as Unicode superscript");
+		assert.ok(text.includes("第二行含行内代码 <br>"), "inline code `<br>` must remain literal");
+		assert.ok(semanticCalls.includes("success") && semanticCalls.includes("error"));
+
+		for (const line of lines) {
+			assert.ok(visibleWidth(line) <= 72, `callout line exceeded 72 cols: ${stripTerminalSequences(line)}`);
+		}
+	} finally {
+		uninstall();
+	}
+});
+
+test("feature toggles disable mermaid, math, and callouts independently and persist in config", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-md-render-toggles-"));
+	try {
+		const file = join(dir, "config.json");
+		saveConfig({ ...DEFAULT_CONFIG, mermaid: false, math: false, callouts: false }, file);
+		const reloaded = loadConfig(file);
+		assert.equal(reloaded.mermaid, false);
+		assert.equal(reloaded.math, false);
+		assert.equal(reloaded.callouts, false);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+
+	const config: MarkdownRenderConfig = { ...DEFAULT_CONFIG, mermaid: false, math: false, callouts: false };
+	const uninstall = installMarkdownPatch({
+		getConfig: () => config,
+		getPillBgAnsi: () => "",
+		isFullscreen: () => true,
+	});
+	try {
+		bumpRenderVersion();
+		const src = [
+			"```mermaid",
+			"flowchart TD",
+			"  A --> B",
+			"```",
+			"",
+			"```math",
+			String.raw`\alpha + \beta`,
+			"```",
+			"",
+			"> [!NOTE]",
+			"> Plain blockquote when callouts=false",
+		].join("\n");
+		const md = new Markdown(src, 0, 0, createTestTheme());
+		const text = plain(md.render(72)).join("\n");
+		assert.ok(!text.includes("╭─ mermaid "), "mermaid card should not render when mermaid=false");
+		assert.ok(text.includes("A --> B"));
+		assert.ok(text.includes("\\alpha + \\beta"), "fenced math should stay raw code when math=false");
+		assert.ok(text.includes("[!NOTE]"), "callout marker should stay plain blockquote when callouts=false");
+	} finally {
+		uninstall();
+	}
+});

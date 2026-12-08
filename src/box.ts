@@ -293,3 +293,46 @@ export function renderMarkdownPreviewCard(options: PreviewCardOptions): string[]
 		preserveOuterBg,
 	});
 }
+
+export interface RichPreviewCardOptions {
+	title: string;
+	bodyLines: string[];
+	width: number;
+	theme: MarkdownTheme;
+	buttons: BoxButton[];
+	styleTitle?: (text: string) => string;
+	padVertical?: boolean;
+	wrapBody?: boolean;
+	preserveOuterBg?: boolean;
+}
+
+export function renderRichPreviewCard(options: RichPreviewCardOptions): string[] | undefined {
+	const {
+		title,
+		bodyLines,
+		width,
+		theme,
+		buttons,
+		styleTitle,
+		padVertical = true,
+		wrapBody = false,
+		preserveOuterBg = false,
+	} = options;
+	if (width < MIN_BOX_WIDTH) return undefined;
+
+	const borderFn = (t: string) =>
+		typeof theme.quoteBorder === "function" ? theme.quoteBorder(t) : theme.codeBlockBorder(t);
+	const titleFn = styleTitle ?? ((t: string) => theme.heading(t));
+
+	return renderFrame({
+		width,
+		title,
+		bodyLines,
+		buttons,
+		border: borderFn,
+		styleTitle: titleFn,
+		padVertical,
+		wrapBody,
+		preserveOuterBg,
+	});
+}

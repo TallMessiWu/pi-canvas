@@ -21,6 +21,12 @@ export interface MarkdownRenderConfig {
 	codeBoxes: boolean;
 	/** Auto-repair mismatched nested fences inside ```markdown blocks before lexing. */
 	repairNestedFences: boolean;
+	/** Render Mermaid diagrams (including nested blocks, dialect fences, and LR->TD auto-reflow). */
+	mermaid: boolean;
+	/** Enhanced LaTeX math rendering (inline, display, fenced ```math/```latex, extended commands, width fallback). */
+	math: boolean;
+	/** Render GitHub-style callout alerts (> [!NOTE], > [!WARNING], etc.) and safe inline HTML (<br>, <sup>, <sub>, <kbd>). */
+	callouts: boolean;
 	/** Minimum inner content width required to render a nested markdown preview card. */
 	minPreviewWidth: number;
 }
@@ -32,6 +38,9 @@ export const DEFAULT_CONFIG: Readonly<MarkdownRenderConfig> = Object.freeze({
 	inlineCodePills: true,
 	codeBoxes: true,
 	repairNestedFences: true,
+	mermaid: true,
+	math: true,
+	callouts: true,
 	minPreviewWidth: 24,
 });
 
@@ -63,6 +72,9 @@ export function normalizeConfig(raw: unknown): MarkdownRenderConfig {
 			typeof src.repairNestedFences === "boolean"
 				? src.repairNestedFences
 				: DEFAULT_CONFIG.repairNestedFences,
+		mermaid: typeof src.mermaid === "boolean" ? src.mermaid : DEFAULT_CONFIG.mermaid,
+		math: typeof src.math === "boolean" ? src.math : DEFAULT_CONFIG.math,
+		callouts: typeof src.callouts === "boolean" ? src.callouts : DEFAULT_CONFIG.callouts,
 		minPreviewWidth: clampWidth(src.minPreviewWidth, DEFAULT_CONFIG.minPreviewWidth),
 	};
 }
@@ -90,6 +102,9 @@ export function formatConfigSummary(config: MarkdownRenderConfig): string {
 		`prose=${config.richProse ? "on" : "off"}`,
 		`pills=${config.inlineCodePills ? "on" : "off"}`,
 		`boxes=${config.codeBoxes ? "on" : "off"}`,
+		`mermaid=${config.mermaid ? "on" : "off"}`,
+		`math=${config.math ? "on" : "off"}`,
+		`callouts=${config.callouts ? "on" : "off"}`,
 		`repair=${config.repairNestedFences ? "on" : "off"}`,
 	].join(" · ");
 }

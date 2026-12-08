@@ -22,7 +22,8 @@ if (piNodeModules) {
 		resolve(specifier, context, nextResolve) {
 			if (
 				specifier === "@earendil-works/pi-tui" ||
-				specifier === "@earendil-works/pi-coding-agent"
+				specifier === "@earendil-works/pi-coding-agent" ||
+				specifier === "lovely-mermaid"
 			) {
 				const pkgDir = join(piNodeModules, specifier);
 				const pkgJson = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8"));

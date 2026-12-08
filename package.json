@@ -1,7 +1,7 @@
 {
   "name": "pi-markdown-render",
   "version": "0.1.0",
-  "description": "Rich inline Markdown rendering for Pi TUI: clean headings and bullets, inline code pills, rounded code cards with click-to-copy, recursive markdown-block preview cards, and nested-fence repair",
+  "description": "Rich inline Markdown rendering for Pi TUI: clean headings and bullets, inline code pills, rounded code cards with click-to-copy, recursive markdown-block preview cards, Mermaid diagrams, enhanced LaTeX math, GitHub callouts, and nested-fence repair",
   "license": "MIT",
   "type": "module",
   "repository": {
@@ -12,6 +12,9 @@
     "pi-package",
     "pi-extension",
     "markdown",
+    "mermaid",
+    "latex",
+    "math",
     "code-blocks",
     "terminal",
     "tui"
@@ -29,6 +32,9 @@
     "skills": [],
     "prompts": [],
     "themes": []
+  },
+  "dependencies": {
+    "lovely-mermaid": "^0.3.3"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

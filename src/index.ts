@@ -8,6 +8,12 @@ import {
 	type MarkdownRenderConfig,
 } from "./config.ts";
 import { repairNestedFences } from "./fence-repair.ts";
+import { isMathLang, normalizeLatex, preprocessMarkdownMath, renderEnhancedLatex } from "./math.ts";
+import {
+	isMermaidLang,
+	renderMermaidDiagram,
+	stripRedundantMermaidWarnings,
+} from "./mermaid.ts";
 import {
 	bumpRenderVersion,
 	defaultPillBgAnsi,
@@ -29,9 +35,19 @@ export default function piMarkdownRender(pi: ExtensionAPI): void {
 
 	pi.registerMarkdownTransformer(
 		(markdown, context) => {
-			if (!config.enabled || !config.repairNestedFences) return markdown;
+			if (!config.enabled) return markdown;
 			if (context?.messageType === "assistant-thinking") return markdown;
-			return repairNestedFences(markdown);
+			let out = markdown;
+			if (config.repairNestedFences) {
+				out = repairNestedFences(out);
+			}
+			if (config.math) {
+				out = preprocessMarkdownMath(out);
+			}
+			if (config.mermaid && typeof context?.availableWidth === "number") {
+				out = stripRedundantMermaidWarnings(out, context.availableWidth);
+			}
+			return out;
 		},
 		{
 			messageTypes: ["user", "assistant", "custom", "summary"],
@@ -60,7 +76,7 @@ export default function piMarkdownRender(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("md-render", {
-		description: "Configure rich inline Markdown rendering and nested ```markdown preview depth",
+		description: "Configure rich inline Markdown rendering (Mermaid, math, callouts, ```markdown previews)",
 		getArgumentCompletions: (prefix) => {
 			const items = [
 				{ value: "status", label: "status", description: "Show current settings" },
@@ -83,6 +99,12 @@ export default function piMarkdownRender(pi: ExtensionAPI): void {
 				{ value: "pills off", label: "pills off", description: "Disable inline code background pills" },
 				{ value: "boxes on", label: "boxes on", description: "Rounded boxes for code blocks" },
 				{ value: "boxes off", label: "boxes off", description: "Use Pi's default code fences" },
+				{ value: "mermaid on", label: "mermaid on", description: "Render Mermaid diagrams and dialects" },
+				{ value: "mermaid off", label: "mermaid off", description: "Disable Mermaid card rendering" },
+				{ value: "math on", label: "math on", description: "Enhanced LaTeX inline/display/fenced math" },
+				{ value: "math off", label: "math off", description: "Use Pi's default LaTeX renderer" },
+				{ value: "callouts on", label: "callouts on", description: "Render GitHub alerts and inline HTML tags" },
+				{ value: "callouts off", label: "callouts off", description: "Keep raw blockquotes and HTML tags" },
 				{
 					value: "repair on",
 					label: "repair on",
@@ -142,11 +164,17 @@ export default function piMarkdownRender(pi: ExtensionAPI): void {
 				case "prose":
 				case "pills":
 				case "boxes":
+				case "mermaid":
+				case "math":
+				case "callouts":
 				case "repair": {
 					const keyMap: Record<string, keyof MarkdownRenderConfig> = {
 						prose: "richProse",
 						pills: "inlineCodePills",
 						boxes: "codeBoxes",
+						mermaid: "mermaid",
+						math: "math",
+						callouts: "callouts",
 						repair: "repairNestedFences",
 					};
 					const key = keyMap[cmd]!;
@@ -163,7 +191,7 @@ export default function piMarkdownRender(pi: ExtensionAPI): void {
 				}
 				default:
 					ctx.ui.notify(
-						"Usage: /md-render [status|on|off|depth <0..5>|prose|pills|boxes|repair|reset]",
+						"Usage: /md-render [status|on|off|depth <0..5>|prose|pills|boxes|mermaid|math|callouts|repair|reset]",
 						"warning",
 					);
 			}
@@ -174,4 +202,7 @@ export default function piMarkdownRender(pi: ExtensionAPI): void {
 export { repairNestedFences, isMarkdownLang } from "./fence-repair.ts";
 export { DEFAULT_CONFIG, loadConfig, saveConfig, normalizeConfig } from "./config.ts";
 export { installMarkdownPatch } from "./patch.ts";
-export { renderCodeBox, renderMarkdownPreviewCard, stripMarkers } from "./box.ts";
+export { renderCodeBox, renderMarkdownPreviewCard, renderRichPreviewCard, stripMarkers } from "./box.ts";
+export { isMathLang, normalizeLatex, preprocessMarkdownMath, renderEnhancedLatex } from "./math.ts";
+export { isMermaidLang, renderMermaidDiagram, stripRedundantMermaidWarnings } from "./mermaid.ts";
+export { parseCallout, normalizeInlineHtmlTokens } from "./callout.ts";

@@ -14,12 +14,26 @@ import {
 	languageLabel,
 	renderCodeBox,
 	renderMarkdownPreviewCard,
+	renderRichPreviewCard,
 	stripMarkers,
 	type BoxButton,
 	type Hit,
 } from "./box.ts";
+import { normalizeInlineHtmlTokens, parseCallout, renderCallout } from "./callout.ts";
 import type { MarkdownRenderConfig } from "./config.ts";
 import { isMarkdownLang } from "./fence-repair.ts";
+import {
+	isMathLang,
+	preprocessMarkdownMath,
+	renderEnhancedLatex,
+	stripOuterMathDelimiters,
+} from "./math.ts";
+import {
+	isDiagramCodeSpanText,
+	isMermaidLang,
+	isPreRenderedDiagramParagraph,
+	renderMermaidDiagram,
+} from "./mermaid.ts";
 import { wrapRichAnsi } from "./wrap.ts";
 
 const SLOT_KEY = Symbol.for("pi.markdown-render.slot.v1");
@@ -29,15 +43,6 @@ const ROOT_STATE_KEY = Symbol.for("pi.markdown-render.root-state.v1");
 const PILL_WRAPPED_KEY = Symbol.for("pi.markdown-render.pill-wrapped.v1");
 
 const COPIED_FEEDBACK_MS = 1500;
-const MERMAID_LANGS = new Set([
-	"mermaid",
-	"statediagram",
-	"statediagram-v2",
-	"classdiagram",
-	"classdiagram-v2",
-	"erdiagram",
-	"sequencediagram",
-]);
 
 const UNORDERED_BULLETS = ["• ", "◦ ", "▪ "] as const;
 
@@ -78,6 +83,7 @@ interface MarkdownInternals {
 		styleContext?: InlineStyleContext,
 	): string[];
 	getStylePrefix(styleFn: (text: string) => string): string;
+	applyBlockTextStyle?(text: string, styleContext?: InlineStyleContext): string;
 	getOrderedListMarker?(item: Tokens.ListItem): string | undefined;
 	handleMouse?(event: TuiMouseEvent): TuiMouseEventResult | undefined;
 	[STATE_KEY]?: RootState;
@@ -152,12 +158,15 @@ interface PatchSlot {
 	handlers?: PatchHandlers;
 }
 
+export type SemanticColor = "accent" | "success" | "warning" | "error";
+
 export interface PatchRuntime {
 	getConfig: () => MarkdownRenderConfig;
 	getPillBgAnsi: () => string;
 	/** Optional theme-aware stylers for secondary UI text (code box titles, buttons, H4 marker) and copy feedback. */
 	styleMuted?: (text: string, mdTheme: MarkdownTheme) => string;
 	styleSuccess?: (text: string, mdTheme: MarkdownTheme) => string;
+	styleSemantic?: (color: SemanticColor, text: string, mdTheme: MarkdownTheme) => string;
 	/** When true, only style transcript Markdown components (which carry options.transform) and their recursive preview children, leaving dialog/popup Markdown widgets untouched. */
 	onlyTranscriptMarkdown?: boolean;
 	isFullscreen?: () => boolean;
@@ -224,6 +233,22 @@ export function defaultStyleSuccess(text: string, mdTheme: MarkdownTheme): strin
 	if (theme) {
 		try {
 			return theme.fg("success", text);
+		} catch {
+			// Fall back to MarkdownTheme heading color below.
+		}
+	}
+	return mdTheme.heading(text);
+}
+
+export function defaultStyleSemantic(
+	color: SemanticColor,
+	text: string,
+	mdTheme: MarkdownTheme,
+): string {
+	const theme = activeCtx?.ui?.theme;
+	if (theme) {
+		try {
+			return theme.fg(color, text);
 		} catch {
 			// Fall back to MarkdownTheme heading color below.
 		}
@@ -440,6 +465,7 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 	const onlyTranscript = runtime.onlyTranscriptMarkdown === true;
 	const styleMuted = runtime.styleMuted ?? defaultStyleMuted;
 	const styleSuccess = runtime.styleSuccess ?? defaultStyleSuccess;
+	const styleSemantic = runtime.styleSemantic ?? defaultStyleSemantic;
 	const isFullscreen = runtime.isFullscreen ?? defaultIsFullscreen;
 	const copy = runtime.copy ?? copyToClipboard;
 	const requestRender = runtime.requestRender ?? (() => activeTui?.requestRender?.());
@@ -447,6 +473,33 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 		runtime.notifyError ??
 		((msg: string) => activeCtx?.ui?.notify?.(msg, "error"));
 	const feedbackMs = runtime.feedbackMs ?? COPIED_FEEDBACK_MS;
+
+	const enhanceInlineTokens = (
+		tokens: Token[],
+		config: MarkdownRenderConfig,
+		allowLatex: boolean,
+	): Token[] => {
+		let cur = config.callouts ? normalizeInlineHtmlTokens(tokens) : tokens;
+		if (!config.math || !allowLatex) return cur;
+
+		let hasLatex = false;
+		for (const tok of cur) {
+			if (tok.type === "latex") {
+				hasLatex = true;
+				break;
+			}
+		}
+		if (!hasLatex) return cur;
+
+		return cur.map((tok) => {
+			if (tok.type !== "latex") return tok;
+			const latexTok = tok as Token & { text?: string; pending?: boolean };
+			if (latexTok.pending || typeof latexTok.text !== "string") return tok;
+			const rendered = renderEnhancedLatex(latexTok.text, { display: false });
+			if (!rendered) return tok;
+			return { type: "text", raw: rendered.text, text: rendered.text } as Token;
+		});
+	};
 
 	const handlers: PatchHandlers = {
 		render(this: MarkdownInternals, width: number): string[] {
@@ -522,6 +575,10 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 				(token.type === "paragraph" || token.type === "text") &&
 				(config.richProse || config.inlineCodePills)
 			) {
+				// Preserve exact line alignment for pre-rendered Mermaid / ASCII diagram paragraphs.
+				if (isPreRenderedDiagramParagraph(token)) {
+					return slot!.original.renderToken.call(this, token, width, nextTokenType, styleContext);
+				}
 				const rawLines = slot!.original.renderToken.call(
 					this,
 					token,
@@ -540,17 +597,63 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 				return out;
 			}
 
+			if (token.type === "latexBlock" && config.math && this.options?.renderLatex !== false) {
+				const latexToken = token as Token & { raw: string; text: string; pending?: boolean };
+				if (!latexToken.pending && typeof latexToken.text === "string") {
+					const indent = width >= 24 ? "  " : "";
+					const availWidth = Math.max(1, width - indent.length);
+					const rendered = renderEnhancedLatex(latexToken.text, {
+						display: true,
+						maxWidth: availWidth,
+					});
+					if (rendered) {
+						const applyStyle = (text: string) =>
+							typeof this.applyBlockTextStyle === "function"
+								? this.applyBlockTextStyle(text, styleContext)
+								: styleContext
+									? styleContext.applyText(text)
+									: text;
+						const out: string[] = [];
+						for (const line of rendered.text.split("\n")) {
+							const styled = applyStyle(line);
+							if (rendered.is2D || visibleWidth(styled) <= availWidth) {
+								out.push(indent + styled);
+							} else {
+								for (const wrapped of wrapRichAnsi(styled, availWidth)) {
+									out.push(indent + wrapped);
+								}
+							}
+						}
+						if (nextTokenType && nextTokenType !== "space") {
+							out.push("");
+						}
+						return out;
+					}
+				}
+				return slot!.original.renderToken.call(this, token, width, nextTokenType, styleContext);
+			}
+
+			if (token.type === "blockquote" && config.callouts) {
+				const parsedCallout = parseCallout(token as Tokens.Blockquote);
+				if (parsedCallout) {
+					return renderCallout(parsedCallout, width, nextTokenType, {
+						renderToken: (child, childWidth, childNext) =>
+							this.renderToken(child, childWidth, childNext),
+						theme: this.theme,
+						styleSemantic,
+					});
+				}
+			}
+
 			if (token.type === "code") {
 				const codeToken = token as Tokens.Code;
-				const lang = languageLabel(codeToken.lang).toLowerCase();
-				if (MERMAID_LANGS.has(lang)) {
-					return slot!.original.renderToken.call(this, token, width, nextTokenType, styleContext);
-				}
-
 				const depth = this[DEPTH_KEY] ?? 0;
 				const rootState = getRootState(this);
 				const blockId = idForToken(rootState, token);
 				const isMd = isMarkdownLang(codeToken.lang);
+				const isMermaid = isMermaidLang(codeToken.lang);
+				const isMath = isMathLang(codeToken.lang);
+
 				rootState.blocks.set(blockId, {
 					code: codeToken.text,
 					lang: codeToken.lang,
@@ -571,11 +674,155 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 					return { blockId, action: "copy", label, styled };
 				};
 
-				const makeToggleButton = (showingPreview: boolean): BoxButton => {
-					const label = showingPreview ? "raw" : "preview";
+				const makeToggleButton = (showingPreview: boolean, previewLabel = "preview"): BoxButton => {
+					const label = showingPreview ? "raw" : previewLabel;
 					const styled = styleMuted(label, this.theme);
 					return { blockId, action: "toggle", label, styled };
 				};
+
+				if (isMermaid) {
+					if (config.mermaid && innerWidth >= 16) {
+						const diagram = renderMermaidDiagram(codeToken.text, codeToken.lang, {
+							maxWidth: innerWidth,
+							theme: this.theme,
+							piTheme: activeCtx?.ui?.theme,
+							preserveOuterBg,
+						});
+						const canDiagram = diagram.ok;
+						const showDiagram = canDiagram && !rootState.rawBlocks.has(blockId);
+
+						const buttons: BoxButton[] = [];
+						if (full) {
+							if (canDiagram) buttons.push(makeToggleButton(showDiagram, "diagram"));
+							buttons.push(makeCopyButton());
+						}
+
+						if (showDiagram && diagram.ok) {
+							const title = diagram.titleSuffix ? `mermaid (${diagram.titleSuffix})` : "mermaid";
+							const card = renderRichPreviewCard({
+								title,
+								bodyLines: diagram.lines,
+								width,
+								theme: this.theme,
+								buttons,
+								padVertical: true,
+								wrapBody: false,
+								preserveOuterBg,
+							});
+							if (card) {
+								if (nextTokenType && nextTokenType !== "space") card.push("");
+								return card;
+							}
+						}
+
+						if (config.codeBoxes) {
+							const titleOverride =
+								!diagram.ok && diagram.tooWide && diagram.neededWidth
+									? `mermaid · ${diagram.neededWidth} cols`
+									: languageLabel(codeToken.lang) || "mermaid";
+							const boxed = renderCodeBox({
+								code: codeToken.text,
+								lang: codeToken.lang,
+								width,
+								theme: this.theme,
+								buttons,
+								titleOverride,
+								styleTitle: styleCodeTitle,
+								preserveOuterBg,
+							});
+							if (boxed) {
+								if (nextTokenType && nextTokenType !== "space") boxed.push("");
+								return boxed;
+							}
+						}
+					}
+
+					if (!config.mermaid) {
+						return slot!.original.renderToken.call(this, token, width, nextTokenType, styleContext);
+					}
+					if (config.codeBoxes) {
+						const buttons: BoxButton[] = full ? [makeCopyButton()] : [];
+						const boxed = renderCodeBox({
+							code: codeToken.text,
+							lang: codeToken.lang,
+							width,
+							theme: this.theme,
+							buttons,
+							styleTitle: styleCodeTitle,
+							preserveOuterBg,
+						});
+						if (boxed) {
+							if (nextTokenType && nextTokenType !== "space") boxed.push("");
+							return boxed;
+						}
+					}
+					return slot!.original.renderToken.call(this, token, width, nextTokenType, styleContext);
+				}
+
+				if (isMath && config.math && this.options?.renderLatex !== false) {
+					const expr = stripOuterMathDelimiters(codeToken.text);
+					const rendered =
+						innerWidth >= 12
+							? renderEnhancedLatex(expr, { display: true, maxWidth: innerWidth })
+							: undefined;
+					const canPreview = Boolean(rendered);
+					const showPreview = canPreview && !rootState.rawBlocks.has(blockId);
+
+					const buttons: BoxButton[] = [];
+					if (full) {
+						if (canPreview) buttons.push(makeToggleButton(showPreview, "preview"));
+						buttons.push(makeCopyButton());
+					}
+
+					if (showPreview && rendered) {
+						const applyStyle = (text: string) =>
+							typeof this.applyBlockTextStyle === "function"
+								? this.applyBlockTextStyle(text, styleContext)
+								: styleContext
+									? styleContext.applyText(text)
+									: text;
+						const bodyLines: string[] = [];
+						for (const line of rendered.text.split("\n")) {
+							const styled = applyStyle(line);
+							if (rendered.is2D || visibleWidth(styled) <= innerWidth) {
+								bodyLines.push(styled);
+							} else {
+								bodyLines.push(...wrapRichAnsi(styled, innerWidth));
+							}
+						}
+						const card = renderRichPreviewCard({
+							title: "math",
+							bodyLines,
+							width,
+							theme: this.theme,
+							buttons,
+							padVertical: true,
+							wrapBody: false,
+							preserveOuterBg,
+						});
+						if (card) {
+							if (nextTokenType && nextTokenType !== "space") card.push("");
+							return card;
+						}
+					}
+
+					if (config.codeBoxes) {
+						const boxed = renderCodeBox({
+							code: codeToken.text,
+							lang: codeToken.lang,
+							width,
+							theme: this.theme,
+							buttons,
+							titleOverride: languageLabel(codeToken.lang) || "math",
+							styleTitle: styleCodeTitle,
+							preserveOuterBg,
+						});
+						if (boxed) {
+							if (nextTokenType && nextTokenType !== "space") boxed.push("");
+							return boxed;
+						}
+					}
+				}
 
 				if (isMd) {
 					const canPreview =
@@ -596,8 +843,11 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 									renderLatex: this.options.renderLatex,
 								}
 							: undefined;
+						const childSource = config.math
+							? preprocessMarkdownMath(codeToken.text)
+							: codeToken.text;
 						const child = new Markdown(
-							codeToken.text,
+							childSource,
 							0,
 							0,
 							this.theme,
@@ -665,21 +915,29 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 
 		renderInlineTokens(this: MarkdownInternals, tokens, styleContext): string {
 			const config = runtime.getConfig();
+			if (!config.enabled || !isEligibleMarkdown(this, onlyTranscript)) {
+				return slot!.original.renderInlineTokens.call(this, tokens, styleContext);
+			}
+
+			const preparedTokens = enhanceInlineTokens(
+				tokens,
+				config,
+				this.options?.renderLatex !== false,
+			);
+
 			if (
-				!config.enabled ||
 				!config.inlineCodePills ||
-				!isEligibleMarkdown(this, onlyTranscript) ||
 				this.defaultTextStyle?.bgColor ||
 				!this.theme ||
 				typeof this.theme.code !== "function" ||
 				(this.theme as unknown as Record<symbol, boolean>)[PILL_WRAPPED_KEY]
 			) {
-				return slot!.original.renderInlineTokens.call(this, tokens, styleContext);
+				return slot!.original.renderInlineTokens.call(this, preparedTokens, styleContext);
 			}
 
 			const pillBg = runtime.getPillBgAnsi();
 			if (!pillBg) {
-				return slot!.original.renderInlineTokens.call(this, tokens, styleContext);
+				return slot!.original.renderInlineTokens.call(this, preparedTokens, styleContext);
 			}
 
 			const origTheme = this.theme;
@@ -688,14 +946,14 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 				...origTheme,
 				[PILL_WRAPPED_KEY]: true,
 				code(text: string): string {
-					// Keep ANSI-bearing code spans (e.g. colored ASCII diagrams) untouched.
-					if (text.includes("\x1b")) return origCode(text);
+					// Keep ANSI-bearing and box-drawing diagram code spans untouched.
+					if (isDiagramCodeSpanText(text)) return origCode(text);
 					return `${pillBg}${origCode(text)}\x1b[49m`;
 				},
 			};
 			this.theme = wrappedTheme;
 			try {
-				return slot!.original.renderInlineTokens.call(this, tokens, styleContext);
+				return slot!.original.renderInlineTokens.call(this, preparedTokens, styleContext);
 			} finally {
 				this.theme = origTheme;
 			}
