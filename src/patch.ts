@@ -3,7 +3,6 @@ import {
 	Markdown,
 	TuiAltScreen,
 	visibleWidth,
-	wrapTextWithAnsi,
 	type MarkdownTheme,
 	type Token,
 	type Tokens,
@@ -21,11 +20,13 @@ import {
 } from "./box.ts";
 import type { MarkdownRenderConfig } from "./config.ts";
 import { isMarkdownLang } from "./fence-repair.ts";
+import { wrapRichAnsi } from "./wrap.ts";
 
 const SLOT_KEY = Symbol.for("pi.markdown-render.slot.v1");
 const STATE_KEY = Symbol.for("pi.markdown-render.state.v1");
 const DEPTH_KEY = Symbol.for("pi.markdown-render.depth.v1");
 const ROOT_STATE_KEY = Symbol.for("pi.markdown-render.root-state.v1");
+const PILL_WRAPPED_KEY = Symbol.for("pi.markdown-render.pill-wrapped.v1");
 
 const COPIED_FEEDBACK_MS = 1500;
 const MERMAID_LANGS = new Set([
@@ -241,19 +242,25 @@ function renderRichHeading(
 	const lines: string[] = [];
 
 	if (depth === 1) {
-		lines.push(headingText);
-		const ruleWidth = Math.min(width, Math.max(12, visibleWidth(headingText)));
+		const wrapped = wrapRichAnsi(headingText, width);
+		lines.push(...wrapped);
+		const ruleWidth = Math.min(width, Math.max(12, visibleWidth(wrapped[0] ?? headingText)));
 		lines.push(md.theme.hr("━".repeat(ruleWidth)));
-	} else if (depth === 2) {
-		lines.push(md.theme.heading(md.theme.bold("▌ ")) + headingText);
-	} else if (depth === 3) {
-		lines.push(md.theme.heading("▎ ") + headingText);
 	} else {
-		const accent =
-			typeof md.theme.quoteBorder === "function"
-				? md.theme.quoteBorder("▸ ")
-				: md.theme.heading("▸ ");
-		lines.push(accent + headingText);
+		const prefix =
+			depth === 2
+				? md.theme.heading(md.theme.bold("▌ "))
+				: depth === 3
+					? md.theme.heading("▎ ")
+					: typeof md.theme.quoteBorder === "function"
+						? md.theme.quoteBorder("▸ ")
+						: md.theme.heading("▸ ");
+		const prefixWidth = visibleWidth(prefix);
+		const wrapped = wrapRichAnsi(headingText, Math.max(1, width - prefixWidth));
+		const cont = " ".repeat(prefixWidth);
+		for (let i = 0; i < wrapped.length; i++) {
+			lines.push((i === 0 ? prefix : cont) + wrapped[i]!);
+		}
 	}
 
 	if (nextTokenType && nextTokenType !== "space") {
@@ -268,9 +275,10 @@ function renderRichList(
 	depth: number,
 	width: number,
 	styleContext: InlineStyleContext | undefined,
+	indentCols: number = depth * 2,
 ): string[] {
 	const lines: string[] = [];
-	const indent = "  ".repeat(depth);
+	const indent = " ".repeat(indentCols);
 	const startNumber = typeof token.start === "number" ? token.start : 1;
 
 	for (let i = 0; i < token.items.length; i++) {
@@ -289,20 +297,30 @@ function renderRichList(
 			marker = UNORDERED_BULLETS[Math.min(depth, UNORDERED_BULLETS.length - 1)]!;
 		}
 
+		const markerWidth = visibleWidth(marker);
 		const firstPrefix = indent + md.theme.listBullet(marker) + (styleContext?.stylePrefix ?? "");
-		const continuationPrefix = indent + " ".repeat(visibleWidth(marker));
-		const itemWidth = Math.max(1, width - visibleWidth(firstPrefix));
+		const continuationPrefix = indent + " ".repeat(markerWidth);
+		const itemWidth = Math.max(1, width - indentCols - markerWidth);
 		let renderedAnyLine = false;
 
 		for (const itemToken of item.tokens ?? []) {
 			if (itemToken.type === "list") {
-				lines.push(...md.renderList(itemToken as Tokens.List, depth + 1, width, styleContext));
+				lines.push(
+					...renderRichList(
+						md,
+						itemToken as Tokens.List,
+						depth + 1,
+						width,
+						styleContext,
+						indentCols + markerWidth,
+					),
+				);
 				renderedAnyLine = true;
 				continue;
 			}
 			const itemLines = md.renderToken(itemToken, itemWidth, undefined, styleContext);
 			for (const line of itemLines) {
-				for (const wrappedLine of wrapTextWithAnsi(line, itemWidth)) {
+				for (const wrappedLine of wrapRichAnsi(line, itemWidth)) {
 					const linePrefix = renderedAnyLine ? continuationPrefix : firstPrefix;
 					lines.push(linePrefix + wrappedLine);
 					renderedAnyLine = true;
@@ -442,6 +460,28 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 				return renderRichHeading(this, token as Tokens.Heading, width, nextTokenType);
 			}
 
+			if (
+				(token.type === "paragraph" || token.type === "text") &&
+				(config.richProse || config.inlineCodePills)
+			) {
+				const rawLines = slot!.original.renderToken.call(
+					this,
+					token,
+					width,
+					nextTokenType,
+					styleContext,
+				);
+				const out: string[] = [];
+				for (const line of rawLines) {
+					if (line === "") {
+						out.push("");
+					} else {
+						out.push(...wrapRichAnsi(line, width));
+					}
+				}
+				return out;
+			}
+
 			if (token.type === "code") {
 				const codeToken = token as Tokens.Code;
 				const lang = languageLabel(codeToken.lang).toLowerCase();
@@ -558,7 +598,8 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 				!config.inlineCodePills ||
 				this.defaultTextStyle?.bgColor ||
 				!this.theme ||
-				typeof this.theme.code !== "function"
+				typeof this.theme.code !== "function" ||
+				(this.theme as unknown as Record<symbol, boolean>)[PILL_WRAPPED_KEY]
 			) {
 				return slot!.original.renderInlineTokens.call(this, tokens, styleContext);
 			}
@@ -570,14 +611,16 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 
 			const origTheme = this.theme;
 			const origCode = origTheme.code.bind(origTheme);
-			this.theme = {
+			const wrappedTheme: MarkdownTheme & { [PILL_WRAPPED_KEY]?: true } = {
 				...origTheme,
+				[PILL_WRAPPED_KEY]: true,
 				code(text: string): string {
 					// Keep ANSI-bearing code spans (e.g. colored ASCII diagrams) untouched.
 					if (text.includes("\x1b")) return origCode(text);
 					return `${pillBg}${origCode(text)}\x1b[49m`;
 				},
 			};
+			this.theme = wrappedTheme;
 			try {
 				return slot!.original.renderInlineTokens.call(this, tokens, styleContext);
 			} finally {

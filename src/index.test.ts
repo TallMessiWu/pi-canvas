@@ -351,3 +351,53 @@ test("width safety holds across narrow and wide viewports with CJK and nested ca
 		uninstall();
 	}
 });
+
+test("CJK kinsoku wrapping prevents orphan leading punctuation, pill background bleed, and aligns nested bullets", () => {
+	const config: MarkdownRenderConfig = { ...DEFAULT_CONFIG };
+	const pillBg = "\x1b[48;2;28;32;51m";
+	const uninstall = installMarkdownPatch({
+		getConfig: () => config,
+		getPillBgAnsi: () => pillBg,
+		isFullscreen: () => true,
+	});
+	try {
+		bumpRenderVersion();
+		const src = [
+			"2. **【边界防御】`modelslim.py` 透传 `group_size` 未处理显式 `null` 或负值**",
+			'   - 若 `quant_model_description.json` 含 `"group_size": null` 或负值，`self.quant_description.get("group_size", 0)` 会返回 `None` 或负数；[`ModelSlimW4A8Int8MoE.__init__`](file:///tmp/x.py) 中 `group_size == 0` 为 `False`，会在 `create_weights` 报不直观的 `TypeError` / 负维度 `RuntimeError`。建议改为 `group_size = self.quant_description.get("group_size") or 0` 并校验 `group_size < 0`。',
+			"   - **场景 B（尾部丢弃 + scale 错位）**：若 `in_features > group_size` 但不能整除（如 `intermediate_size=1536, group_size=256, moe_tp_size=4` → `in_features=384`），`in_features // 256 == 1`。",
+		].join("\n");
+
+		const md = new Markdown(src, 0, 0, createTestTheme());
+		const forbiddenStart = /^[，。、；：！？）】》」』]/;
+
+		for (const width of [80, 100, 120, 126, 128, 130, 132, 134]) {
+			const lines = md.render(width);
+			for (const rawLine of lines) {
+				assert.ok(visibleWidth(rawLine) <= width, `width overflow at ${width}`);
+				assert.ok(!rawLine.includes(pillBg + pillBg), "pillBg must not be doubled");
+				// If a line opens a pill background, it must close it with \x1b[49m before trailing pad.
+				const lastOpen = rawLine.lastIndexOf(pillBg);
+				if (lastOpen >= 0) {
+					const lastClose = rawLine.lastIndexOf("\x1b[49m");
+					assert.ok(lastClose > lastOpen, `pill bg bled to end of line at width ${width}: ${rawLine}`);
+				}
+				const trimmed = stripTerminalSequences(rawLine).trimStart();
+				if (trimmed.length > 0) {
+					assert.ok(
+						!forbiddenStart.test(trimmed),
+						`orphan leading punctuation at width ${width}: ${trimmed}`,
+					);
+				}
+			}
+
+			// Nested bullet under "2. " (3 cols) aligns at column 3 ("   ◦ ").
+			const plainLines = plain(lines);
+			const nestedBulletLine = plainLines.find((l) => l.includes("◦ 若"));
+			assert.ok(nestedBulletLine?.startsWith("   ◦ "), `expected 3-space indent: ${nestedBulletLine}`);
+		}
+	} finally {
+		uninstall();
+	}
+});
+
