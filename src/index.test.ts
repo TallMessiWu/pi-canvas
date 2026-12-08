@@ -203,8 +203,9 @@ test("recursive ```markdown preview renders inner markdown and inner code blocks
 
 		// Outer prose rendered
 		assert.ok(textDepth1.includes("▎ 外层正文"));
-		// Depth 1 markdown preview card rendered
-		assert.ok(textDepth1.includes("markdown · preview"));
+		// Depth 1 markdown preview card rendered with clean "markdown" header
+		assert.ok(textDepth1.includes("╭─ markdown "));
+		assert.ok(!textDepth1.includes("markdown · preview"));
 		assert.ok(textDepth1.includes("▸ 评论草稿"), "inner H4 should be rendered without ####");
 		assert.ok(textDepth1.includes("• 检查 scale 和 权重"), "inner list/bold/code should be rendered");
 		assert.ok(!textDepth1.includes("**权重**"), "inner bold markers should be rendered");
@@ -212,7 +213,6 @@ test("recursive ```markdown preview renders inner markdown and inner code blocks
 		assert.ok(textDepth1.includes("python"));
 		assert.ok(textDepth1.includes("scale = 123"));
 		// Depth 2 markdown block stays raw code block at maxMarkdownDepth=1
-		assert.ok(!textDepth1.includes("markdown · preview · L2"));
 		assert.ok(textDepth1.includes("### 第二层示例"), "depth-2 markdown stays source when maxMarkdownDepth=1");
 
 		// Bump to maxMarkdownDepth=2 -> depth-2 markdown ALSO expands!
@@ -220,7 +220,6 @@ test("recursive ```markdown preview renders inner markdown and inner code blocks
 		bumpRenderVersion();
 		const linesDepth2 = md.render(84);
 		const textDepth2 = plain(linesDepth2).join("\n");
-		assert.ok(textDepth2.includes("markdown · preview · L2"));
 		assert.ok(textDepth2.includes("▎ 第二层示例"), "depth-2 H3 rendered when maxMarkdownDepth=2");
 
 		// Set maxMarkdownDepth=0 -> depth-1 markdown stays raw code block
@@ -228,7 +227,7 @@ test("recursive ```markdown preview renders inner markdown and inner code blocks
 		bumpRenderVersion();
 		const linesDepth0 = md.render(84);
 		const textDepth0 = plain(linesDepth0).join("\n");
-		assert.ok(!textDepth0.includes("markdown · preview"));
+		assert.ok(!textDepth0.includes("▸ 评论草稿"));
 		assert.ok(textDepth0.includes("#### 评论草稿"));
 	} finally {
 		uninstall();
@@ -262,12 +261,14 @@ test("clicking raw/preview toggles card mode and clicking copy copies raw source
 		].join("\n");
 
 		const md = new Markdown(src, 0, 0, createTestTheme()) as Markdown & {
-			handleMouse?: (e: TuiMouseEvent) => unknown;
+			handleMouse?: (e: TuiMouseEvent) => { handled?: boolean; render?: boolean } | undefined;
 		};
 		const rendered = plain(md.render(72));
 
-		// Find outer header row with "raw" and "⧉ copy"
-		const outerRow = rendered.findIndex((l) => l.includes("markdown · preview"));
+		// Find outer header row with "markdown", "raw", and "⧉ copy"
+		const outerRow = rendered.findIndex(
+			(l) => l.includes("╭─ markdown ") && l.includes("raw") && l.includes("⧉ copy"),
+		);
 		assert.ok(outerRow >= 0);
 		const rawCol = visibleWidth(rendered[outerRow]!.slice(0, rendered[outerRow]!.indexOf("raw")));
 		const outerCopyCol = visibleWidth(
@@ -279,28 +280,70 @@ test("clicking raw/preview toggles card mode and clicking copy copies raw source
 		assert.ok(pyRow > outerRow);
 		const pyCopyCol = visibleWidth(rendered[pyRow]!.slice(0, rendered[pyRow]!.indexOf("⧉ copy")));
 
+		// Press on nested python copy button is captured (required by TuiAltScreen to synthesize click)
+		const pressPy = md.handleMouse?.({
+			type: "press",
+			button: "left",
+			x: pyCopyCol,
+			y: pyRow,
+		} as TuiMouseEvent);
+		assert.equal(pressPy?.handled, true);
 		// Click nested python copy button -> copies python code!
+		md.handleMouse?.({ type: "release", button: "left", x: pyCopyCol, y: pyRow } as TuiMouseEvent);
 		md.handleMouse?.({ type: "click", button: "left", x: pyCopyCol, y: pyRow } as TuiMouseEvent);
 		await new Promise((r) => setTimeout(r, 10));
 		assert.equal(copied.at(-1), "print('nested')");
 
+		// Press on non-button area is NOT captured (allows text selection)
+		const pressBody = md.handleMouse?.({
+			type: "press",
+			button: "left",
+			x: 2,
+			y: outerRow + 1,
+		} as TuiMouseEvent);
+		assert.equal(pressBody, undefined);
+
 		// Click outer markdown copy button -> copies original raw markdown!
+		assert.equal(
+			md.handleMouse?.({
+				type: "press",
+				button: "left",
+				x: outerCopyCol,
+				y: outerRow,
+			} as TuiMouseEvent)?.handled,
+			true,
+		);
 		md.handleMouse?.({ type: "click", button: "left", x: outerCopyCol, y: outerRow } as TuiMouseEvent);
 		await new Promise((r) => setTimeout(r, 10));
 		assert.ok(copied.at(-1)?.includes("Hello **world**"));
 
-		// Click "raw" button -> switches card to raw source view!
+		// Click "raw" button -> switches card to raw source view (header stays clean "markdown")!
+		assert.equal(
+			md.handleMouse?.({ type: "press", button: "left", x: rawCol, y: outerRow } as TuiMouseEvent)
+				?.handled,
+			true,
+		);
 		md.handleMouse?.({ type: "click", button: "left", x: rawCol, y: outerRow } as TuiMouseEvent);
 		const afterRaw = plain(md.render(72));
 		const afterRawText = afterRaw.join("\n");
-		assert.ok(afterRawText.includes("markdown · raw"));
+		assert.ok(!afterRawText.includes("markdown · raw"));
+		assert.ok(afterRawText.includes("╭─ markdown "));
+		assert.ok(afterRawText.includes("preview"));
 		assert.ok(afterRawText.includes("Hello **world**"));
 
 		// Click "preview" button -> switches back to preview!
-		const rawHeaderRow = afterRaw.findIndex((l) => l.includes("markdown · raw"));
+		const rawHeaderRow = afterRaw.findIndex(
+			(l) => l.includes("╭─ markdown ") && l.includes("preview"),
+		);
 		const previewCol = visibleWidth(
 			afterRaw[rawHeaderRow]!.slice(0, afterRaw[rawHeaderRow]!.indexOf("preview")),
 		);
+		md.handleMouse?.({
+			type: "press",
+			button: "left",
+			x: previewCol,
+			y: rawHeaderRow,
+		} as TuiMouseEvent);
 		md.handleMouse?.({
 			type: "click",
 			button: "left",
@@ -308,7 +351,8 @@ test("clicking raw/preview toggles card mode and clicking copy copies raw source
 			y: rawHeaderRow,
 		} as TuiMouseEvent);
 		const afterBack = plain(md.render(72)).join("\n");
-		assert.ok(afterBack.includes("markdown · preview"));
+		assert.ok(afterBack.includes("raw"));
+		assert.ok(!afterBack.includes("Hello **world**"));
 	} finally {
 		uninstall();
 	}
@@ -400,4 +444,53 @@ test("CJK kinsoku wrapping prevents orphan leading punctuation, pill background 
 		uninstall();
 	}
 });
+
+test("onlyTranscriptMarkdown leaves dialog/popup Markdown untouched while styling transcript Markdown and nested preview cards", () => {
+	const config: MarkdownRenderConfig = { ...DEFAULT_CONFIG, maxMarkdownDepth: 1 };
+	let transformCalls = 0;
+	const uninstall = installMarkdownPatch({
+		getConfig: () => config,
+		getPillBgAnsi: () => "\x1b[48;2;28;32;51m",
+		onlyTranscriptMarkdown: true,
+		isFullscreen: () => true,
+	});
+	try {
+		bumpRenderVersion();
+		const src = [
+			"### Heading",
+			"",
+			"````markdown",
+			"#### Draft",
+			"",
+			"```python",
+			"x = 1",
+			"```",
+			"````",
+		].join("\n");
+
+		// Popup/dialog widget (e.g. rpiv-ask-user-question preview pane): no options.transform
+		const popupMd = new Markdown(src, 0, 0, createTestTheme());
+		const popupText = plain(popupMd.render(60)).join("\n");
+		assert.ok(popupText.includes("### Heading"), "popup Markdown should keep native headings");
+		assert.ok(!popupText.includes("╭─"), "popup Markdown should not draw rounded code boxes");
+		assert.ok(!popupText.includes("⧉ copy"), "popup Markdown should not render copy buttons");
+
+		// Transcript message component: carries options.transform
+		const transcriptMd = new Markdown(src, 0, 0, createTestTheme(), undefined, {
+			transform: (md) => {
+				transformCalls++;
+				return md;
+			},
+		});
+		const transcriptText = plain(transcriptMd.render(68)).join("\n");
+		assert.ok(transcriptText.includes("▎ Heading"), "transcript Markdown should render rich headings");
+		assert.ok(transcriptText.includes("╭─ markdown "), "transcript Markdown should render markdown preview card");
+		assert.ok(transcriptText.includes("▸ Draft"), "nested preview card should render inner markdown");
+		assert.ok(transcriptText.includes("╭─ python "), "nested preview card should box inner code blocks");
+		assert.equal(transformCalls, 1, "outer transform should not re-run on child preview Markdown");
+	} finally {
+		uninstall();
+	}
+});
+
 

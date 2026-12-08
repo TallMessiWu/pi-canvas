@@ -24,6 +24,7 @@ export default function piMarkdownRender(pi: ExtensionAPI): void {
 	const uninstall = installMarkdownPatch({
 		getConfig: () => config,
 		getPillBgAnsi: defaultPillBgAnsi,
+		onlyTranscriptMarkdown: true,
 	});
 
 	pi.registerMarkdownTransformer(

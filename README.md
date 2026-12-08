@@ -19,7 +19,7 @@ Rich inline Markdown rendering for the [Pi](https://pi.dev) coding-agent TUI:
 ## Install
 
 ```bash
-pi install /Users/tallmessiwu/Codes/pi-markdown-render
+pi install git:github.com/TallMessiWu/pi-markdown-render
 ```
 
 Then run `/reload` inside Pi.

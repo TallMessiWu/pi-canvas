@@ -254,7 +254,7 @@ export function renderMarkdownPreviewCard(options: PreviewCardOptions): string[]
 		trimmed.shift();
 	}
 
-	const title = depth <= 1 ? "markdown · preview" : `markdown · preview · L${depth}`;
+	const title = "markdown";
 	const borderFn = (t: string) =>
 		typeof theme.quoteBorder === "function" ? theme.quoteBorder(t) : theme.codeBlockBorder(t);
 	const titleFn = (t: string) => theme.heading(t);

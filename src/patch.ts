@@ -60,6 +60,7 @@ interface MarkdownInternals {
 		preserveOrderedListMarkers?: boolean;
 		preserveBackslashEscapes?: boolean;
 		renderLatex?: boolean;
+		transform?: (text: string, width: number) => string;
 	};
 	invalidate(): void;
 	render(width: number): string[];
@@ -90,6 +91,13 @@ interface BlockEntry {
 	isMarkdown: boolean;
 }
 
+interface PressedButton {
+	x: number;
+	y: number;
+	blockId: number;
+	action: Hit["action"];
+}
+
 interface RootState {
 	nextId: number;
 	ids: Map<string, number>;
@@ -97,6 +105,7 @@ interface RootState {
 	rawBlocks: Set<number>;
 	copiedBlockId: number | undefined;
 	copiedTimer: ReturnType<typeof setTimeout> | undefined;
+	pressed: PressedButton | undefined;
 	full: boolean | undefined;
 	version: number;
 	out?: {
@@ -146,6 +155,8 @@ interface PatchSlot {
 export interface PatchRuntime {
 	getConfig: () => MarkdownRenderConfig;
 	getPillBgAnsi: () => string;
+	/** When true, only style transcript Markdown components (which carry options.transform) and their recursive preview children, leaving dialog/popup Markdown widgets untouched. */
+	onlyTranscriptMarkdown?: boolean;
 	isFullscreen?: () => boolean;
 	copy?: (text: string) => Promise<void>;
 	requestRender?: () => void;
@@ -195,11 +206,17 @@ function getRootState(md: MarkdownInternals): RootState {
 			rawBlocks: new Set(),
 			copiedBlockId: undefined,
 			copiedTimer: undefined,
+			pressed: undefined,
 			full: undefined,
 			version: configVersion,
 		};
 	}
 	return md[STATE_KEY];
+}
+
+function isEligibleMarkdown(md: MarkdownInternals, onlyTranscript: boolean): boolean {
+	if (!onlyTranscript) return true;
+	return (md[DEPTH_KEY] ?? 0) > 0 || typeof md.options?.transform === "function";
 }
 
 function idForToken(state: RootState, token: Token): number {
@@ -386,6 +403,7 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 		};
 	}
 
+	const onlyTranscript = runtime.onlyTranscriptMarkdown === true;
 	const isFullscreen = runtime.isFullscreen ?? defaultIsFullscreen;
 	const copy = runtime.copy ?? copyToClipboard;
 	const requestRender = runtime.requestRender ?? (() => activeTui?.requestRender?.());
@@ -396,6 +414,10 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 
 	const handlers: PatchHandlers = {
 		render(this: MarkdownInternals, width: number): string[] {
+			if (!isEligibleMarkdown(this, onlyTranscript)) {
+				return slot!.original.render.call(this, width);
+			}
+
 			const depth = this[DEPTH_KEY] ?? 0;
 			// Child preview Markdown instances return raw lines with APC markers intact
 			// so the root Markdown collects hit coordinates for nested buttons too.
@@ -452,7 +474,7 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 
 		renderToken(this: MarkdownInternals, token, width, nextTokenType, styleContext): string[] {
 			const config = runtime.getConfig();
-			if (!config.enabled) {
+			if (!config.enabled || !isEligibleMarkdown(this, onlyTranscript)) {
 				return slot!.original.renderToken.call(this, token, width, nextTokenType, styleContext);
 			}
 
@@ -529,13 +551,20 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 					}
 
 					if (showPreview) {
+						const childOptions = this.options
+							? {
+									preserveOrderedListMarkers: this.options.preserveOrderedListMarkers,
+									preserveBackslashEscapes: this.options.preserveBackslashEscapes,
+									renderLatex: this.options.renderLatex,
+								}
+							: undefined;
 						const child = new Markdown(
 							codeToken.text,
 							0,
 							0,
 							this.theme,
 							this.defaultTextStyle,
-							this.options,
+							childOptions,
 						) as unknown as MarkdownInternals;
 						child[DEPTH_KEY] = depth + 1;
 						child[ROOT_STATE_KEY] = rootState;
@@ -561,7 +590,7 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 							width,
 							theme: this.theme,
 							buttons,
-							titleOverride: canPreview ? "markdown · raw" : languageLabel(codeToken.lang) || "markdown",
+							titleOverride: "markdown",
 						});
 						if (boxed) {
 							if (nextTokenType && nextTokenType !== "space") boxed.push("");
@@ -596,6 +625,7 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 			if (
 				!config.enabled ||
 				!config.inlineCodePills ||
+				!isEligibleMarkdown(this, onlyTranscript) ||
 				this.defaultTextStyle?.bgColor ||
 				!this.theme ||
 				typeof this.theme.code !== "function" ||
@@ -630,7 +660,7 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 
 		renderList(this: MarkdownInternals, token, depth, width, styleContext): string[] {
 			const config = runtime.getConfig();
-			if (!config.enabled || !config.richProse) {
+			if (!config.enabled || !config.richProse || !isEligibleMarkdown(this, onlyTranscript)) {
 				return slot!.original.renderList.call(this, token, depth, width, styleContext);
 			}
 			return renderRichList(this, token, depth, width, styleContext);
@@ -638,12 +668,40 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 
 		handleMouse(this: MarkdownInternals, event: TuiMouseEvent): TuiMouseEventResult | undefined {
 			const config = runtime.getConfig();
-			if (config.enabled && event.type === "click" && event.button === "left") {
+			if (config.enabled && isEligibleMarkdown(this, onlyTranscript)) {
 				const state = getRootState(this);
+				if (
+					state.pressed &&
+					(event.type === "drag" || event.type === "release") &&
+					(event.x !== state.pressed.x || event.y !== state.pressed.y)
+				) {
+					state.pressed = undefined;
+				}
+
 				const hit = state.out?.hits.find(
 					(h) => h.row === event.y && event.x >= h.start && event.x < h.end,
 				);
-				if (hit) {
+
+				// Fullscreen TUI only synthesizes a click on release after press is captured.
+				if (event.type === "press" && event.button === "left" && hit) {
+					state.pressed = {
+						x: event.x,
+						y: event.y,
+						blockId: hit.blockId,
+						action: hit.action,
+					};
+					return { handled: true };
+				}
+
+				if (event.type === "click" && event.button === "left" && hit) {
+					const pressed = state.pressed;
+					state.pressed = undefined;
+					if (
+						pressed &&
+						(pressed.blockId !== hit.blockId || pressed.action !== hit.action)
+					) {
+						return { handled: true };
+					}
 					const block = state.blocks.get(hit.blockId);
 					if (hit.action === "toggle") {
 						if (state.rawBlocks.has(hit.blockId)) {
