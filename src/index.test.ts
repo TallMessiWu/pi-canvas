@@ -728,6 +728,130 @@ test("stripRedundantMermaidWarnings removes stale Pi fallback warnings after fen
 		"`Mermaid diagram not rendered: syntax error`  ",
 	].join("\n");
 	assert.equal(stripRedundantMermaidWarnings(broken, 64), broken);
+
+	// Wide fan-out TD diagram that fits after auto-reflowing to LR should also strip stale warning.
+	const wideTd = [
+		"```mermaid",
+		"flowchart TD",
+		'  subgraph G1["Group 1 (Block A)"]',
+		'    A1["Step 1A"] --> B1["Step 1B"]',
+		"  end",
+		'  subgraph G2["Group 2 (Block B)"]',
+		'    A2["Step 2A"] --> B2["Step 2B"]',
+		"  end",
+		'  subgraph G3["Group 3 (Block C)"]',
+		'    A3["Step 3A"] --> B3["Step 3B"]',
+		"  end",
+		'  subgraph G4["Group 4 (Block D)"]',
+		'    A4["Step 4A"] --> B4["Step 4B"]',
+		"  end",
+		'  B1 --> OUT["Merge"]',
+		"  B2 --> OUT",
+		"  B3 --> OUT",
+		"  B4 --> OUT",
+		"```",
+		"",
+		"`\x1b[33mMermaid diagram not rendered: needs 90 columns, 64 available\x1b[39m`  ",
+		"",
+		"后文。",
+	].join("\n");
+	const cleanedTd = stripRedundantMermaidWarnings(wideTd, 64);
+	assert.ok(!cleanedTd.includes("Mermaid diagram not rendered"), "reflowable TD warning should be stripped");
+	assert.ok(cleanedTd.includes("后文。"));
+});
+
+test("mermaid auto-reflows wide fan-out TD flowcharts to LR and reports minimum neededWidth", () => {
+	const config: MarkdownRenderConfig = { ...DEFAULT_CONFIG };
+	const uninstall = installMarkdownPatch({
+		getConfig: () => config,
+		getPillBgAnsi: () => "",
+		isFullscreen: () => true,
+	});
+	try {
+		bumpRenderVersion();
+		const wideTdSrc = [
+			"```mermaid",
+			"flowchart TD",
+			'  subgraph G1["Group 1 (Block A)"]',
+			'    A1["Step 1A"] --> B1["Step 1B"]',
+			"  end",
+			'  subgraph G2["Group 2 (Block B)"]',
+			'    A2["Step 2A"] --> B2["Step 2B"]',
+			"  end",
+			'  subgraph G3["Group 3 (Block C)"]',
+			'    A3["Step 3A"] --> B3["Step 3B"]',
+			"  end",
+			'  subgraph G4["Group 4 (Block D)"]',
+			'    A4["Step 4A"] --> B4["Step 4B"]',
+			"  end",
+			'  B1 --> OUT["Merge"]',
+			"  B2 --> OUT",
+			"  B3 --> OUT",
+			"  B4 --> OUT",
+			"```",
+		].join("\n");
+
+		const md = new Markdown(wideTdSrc, 0, 0, createTestTheme());
+		// At width 64, TD is too wide (4 side-by-side subgraphs), while LR stacks them vertically and fits.
+		const rendered64 = plain(md.render(64)).join("\n");
+		assert.ok(rendered64.includes("mermaid (LR)"), "wide TD diagram should auto-reflow to LR");
+		assert.ok(rendered64.includes("Group 1") && rendered64.includes("Merge"));
+		for (const line of md.render(64)) {
+			assert.ok(visibleWidth(line) <= 64, `reflowed LR line exceeded 64 cols: ${stripTerminalSequences(line)}`);
+		}
+
+		// When even LR exceeds viewport width, title should report the smaller LR width rather than wider TD width.
+		const rendered40 = plain(md.render(40)).join("\n");
+		const colsMatch = /mermaid · (\d+) cols/.exec(rendered40);
+		assert.ok(colsMatch, "too-wide fallback should show needed columns");
+		assert.ok(Number(colsMatch[1]) < 60, `expected smaller LR neededWidth (<60), got ${colsMatch[1]}`);
+	} finally {
+		uninstall();
+	}
+});
+
+test("preprocessMarkdownMath does not split single-line $$...$$ blocks across list items or paragraphs", () => {
+	const config: MarkdownRenderConfig = { ...DEFAULT_CONFIG };
+	const uninstall = installMarkdownPatch({
+		getConfig: () => config,
+		getPillBgAnsi: () => "",
+		isFullscreen: () => true,
+	});
+	try {
+		bumpRenderVersion();
+		const rawMd = [
+			String.raw`1. **规格化数（Normal，$e \neq 0$）**：默认带隐含整数 \`1.\``,
+			String.raw`   $$V = (-1)^s \times 2^{\,e - \text{bias}} \times \left(1 + \frac{m}{2^M}\right)$$`,
+			"",
+			String.raw`2. **非规格化数（Subnormal，$e = 0$）**：隐含位切为 \`0.\``,
+			String.raw`   $$V = (-1)^s \times 2^{\,1 - \text{bias}} \times \left(0 + \frac{m}{2^M}\right)$$`,
+			"",
+			String.raw`两块公式中间还有带空格的行内公式 $ x + y = z $。`,
+			"",
+			String.raw`$$a^2 + b^2 = c^2$$`,
+		].join("\n");
+
+		const preprocessed = preprocessMarkdownMath(rawMd);
+		assert.ok(
+			preprocessed.includes(String.raw`   $$V = (-1)^s \times 2^{\,e - \text{bias}} \times \left(1 + \frac{m}{2^M}\right)$$`),
+			"first single-line $$...$$ must stay intact on one line",
+		);
+		assert.ok(
+			preprocessed.includes(String.raw`   $$V = (-1)^s \times 2^{\,1 - \text{bias}} \times \left(0 + \frac{m}{2^M}\right)$$`),
+			"second single-line $$...$$ must stay intact on one line",
+		);
+		assert.ok(preprocessed.includes("$x + y = z$"), "spaced inline math between single-line $$ blocks must normalize");
+
+		const md = new Markdown(preprocessed, 0, 0, createTestTheme());
+		const rendered = plain(md.render(100)).join("\n");
+		assert.ok(!rendered.includes("$$"), "no raw $$ delimiters should leak into rendered output");
+		assert.ok(!rendered.includes("\\times") && !rendered.includes("\\frac"), "no raw LaTeX commands should leak");
+		assert.ok(rendered.includes("e ≠ 0") && rendered.includes("e = 0"), "inline math in list items must render");
+		assert.ok(rendered.includes("x + y = z"), "inline math between blocks must render");
+		assert.ok(rendered.includes("a² + b² = c²"), "final display formula must render");
+	} finally {
+		uninstall();
+	}
 });
 
 test("enhanced LaTeX normalizes extended commands, spaced inline math, mid-paragraph blocks, wide fallback, and fenced math cards", async () => {

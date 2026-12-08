@@ -852,6 +852,21 @@ function normalizeSpacedInlineMathInLine(line: string): string {
 	return out;
 }
 
+function countUnescapedDoubleDollars(text: string): number {
+	let count = 0;
+	for (let i = 0; i < text.length - 1; i++) {
+		if (text[i] === "\\") {
+			i++;
+			continue;
+		}
+		if (text[i] === "$" && text[i + 1] === "$") {
+			count++;
+			i++;
+		}
+	}
+	return count;
+}
+
 /**
  * Fence-aware Markdown math preprocessor:
  * 1. Trims boundary whitespace in clearly mathematical `$ x + y = z $` spans so pi-tui parses them.
@@ -905,6 +920,11 @@ export function preprocessMarkdownMath(markdown: string): string {
 			if (closePos >= 0) {
 				const before = line.slice(0, closePos).trimEnd();
 				const after = line.slice(closePos + closeDelim.length).trim();
+				if (!after && /^ {0,3}(?:>\s*)*$/.test(line.slice(0, closePos))) {
+					out.push(line);
+					inDisplayMath = undefined;
+					continue;
+				}
 				if (before) out.push(before);
 				out.push(closeDelim);
 				if (after) {
@@ -940,6 +960,7 @@ export function preprocessMarkdownMath(markdown: string): string {
 
 		// Detect display math opener `$$` or `\[` at the end of a non-empty prose line
 		// (e.g. `看这个 $$`, `如下：$$`, or `Formula:\[`), followed by formula lines and closer.
+		// Guard against single-line self-closed `$$...$$` (where `prefix` has an odd count of `$$`).
 		const trailingOpen = /^(.*?\S)[ \t]*(\$\$|\\\[)[ \t]*$/.exec(line);
 		if (
 			trailingOpen &&
@@ -949,21 +970,25 @@ export function preprocessMarkdownMath(markdown: string): string {
 		) {
 			const prefix = trailingOpen[1]!;
 			const delim = trailingOpen[2] as "$$" | "\\[";
-			const closeDelim = delim === "$$" ? "$$" : "\\]";
-			// Verify a matching closer exists on a subsequent line before splitting.
-			let foundClose = false;
-			for (let k = idx + 1; k < lines.length; k++) {
-				if (lines[k]!.includes(closeDelim)) {
-					foundClose = true;
-					break;
+			const isBalancedBeforeTrailing =
+				delim !== "$$" || countUnescapedDoubleDollars(prefix) % 2 === 0;
+			if (isBalancedBeforeTrailing) {
+				const closeDelim = delim === "$$" ? "$$" : "\\]";
+				// Verify a matching closer exists on a subsequent line before splitting.
+				let foundClose = false;
+				for (let k = idx + 1; k < lines.length; k++) {
+					if (lines[k]!.includes(closeDelim)) {
+						foundClose = true;
+						break;
+					}
 				}
-			}
-			if (foundClose) {
-				out.push(normalizeSpacedInlineMathInLine(prefix));
-				out.push("");
-				out.push(delim);
-				inDisplayMath = delim;
-				continue;
+				if (foundClose) {
+					out.push(normalizeSpacedInlineMathInLine(prefix));
+					out.push("");
+					out.push(delim);
+					inDisplayMath = delim;
+					continue;
+				}
 			}
 		}
 

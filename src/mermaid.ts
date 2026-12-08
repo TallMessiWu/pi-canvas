@@ -48,6 +48,21 @@ const KNOWN_HEADER_RE =
 	/^(?:flowchart|graph|sequenceDiagram|stateDiagram(?:-v2)?|classDiagram(?:-v2)?|erDiagram|pie|mindmap|timeline|gitGraph|gantt)\b/i;
 
 const LR_HEADER_RE = /^(\s*(?:flowchart|graph)\s+)(?:LR|RL)\b/im;
+const TD_HEADER_RE = /^(\s*(?:flowchart|graph)\s+)(?:TD|TB|BT)\b/im;
+const BARE_FLOWCHART_HEADER_RE = /^(\s*(?:flowchart|graph))(?=[ \t]*(?:\r?\n|$))/im;
+
+function buildAlternateOrientation(src: string): { src: string; suffix: "TD" | "LR" } | null {
+	if (LR_HEADER_RE.test(src)) {
+		return { src: src.replace(LR_HEADER_RE, "$1TD"), suffix: "TD" };
+	}
+	if (TD_HEADER_RE.test(src)) {
+		return { src: src.replace(TD_HEADER_RE, "$1LR"), suffix: "LR" };
+	}
+	if (BARE_FLOWCHART_HEADER_RE.test(src)) {
+		return { src: src.replace(BARE_FLOWCHART_HEADER_RE, "$1 LR"), suffix: "LR" };
+	}
+	return null;
+}
 
 /** Box-drawing and block characters used by terminal Mermaid diagrams. */
 const DIAGRAM_GLYPH_RE = /[┌┐└┘├┤┬┴┼─│╭╮╰╯╔╗╚╝═║▶◀▲▼█▓▒░┄┆╌╎△▽◇●○]/;
@@ -502,7 +517,8 @@ export type MermaidRenderResult =
 
 /**
  * Render a Mermaid diagram (including dialect fences) to ANSI-styled terminal lines.
- * Automatically retries wide LR/RL flowcharts in TD orientation when they exceed `maxWidth`.
+ * Automatically retries wide flowcharts in the perpendicular orientation (LR/RL <-> TD)
+ * when the original layout exceeds `maxWidth`.
  */
 export function renderMermaidDiagram(
 	code: string,
@@ -541,22 +557,26 @@ export function renderMermaidDiagram(
 		};
 	}
 
-	// Wide LR / RL flowchart: try auto-reflowing to TD so it still renders cleanly.
-	if (LR_HEADER_RE.test(src)) {
-		const tdSrc = src.replace(LR_HEADER_RE, "$1TD");
-		const tdArt = renderArtCached(lovely, tdSrc);
-		if (tdArt && tdArt.plain.length > 0 && tdArt.width <= options.maxWidth) {
-			return {
-				ok: true,
-				lines: colorizeArt(lovely, tdArt, palette, preserveOuterBg),
-				width: tdArt.width,
-				reflowed: true,
-				titleSuffix: "TD",
-			};
+	// Wide flowchart: try auto-reflowing to perpendicular orientation (LR/RL -> TD, TD/TB/BT -> LR).
+	let bestWidth = art.width;
+	const alt = buildAlternateOrientation(src);
+	if (alt) {
+		const altArt = renderArtCached(lovely, alt.src);
+		if (altArt && altArt.plain.length > 0) {
+			if (altArt.width <= options.maxWidth) {
+				return {
+					ok: true,
+					lines: colorizeArt(lovely, altArt, palette, preserveOuterBg),
+					width: altArt.width,
+					reflowed: true,
+					titleSuffix: alt.suffix,
+				};
+			}
+			bestWidth = Math.min(bestWidth, altArt.width);
 		}
 	}
 
-	return { ok: false, tooWide: true, neededWidth: art.width };
+	return { ok: false, tooWide: true, neededWidth: bestWidth };
 }
 
 /**
@@ -665,10 +685,13 @@ export function stripRedundantMermaidWarnings(markdown: string, availableWidth: 
 					const art = renderArtCached(lovely, src);
 					if (art && art.plain.length > 0 && art.width <= innerWidth) {
 						canRender = true;
-					} else if (LR_HEADER_RE.test(src)) {
-						const tdArt = renderArtCached(lovely, src.replace(LR_HEADER_RE, "$1TD"));
-						if (tdArt && tdArt.plain.length > 0 && tdArt.width <= innerWidth) {
-							canRender = true;
+					} else {
+						const alt = buildAlternateOrientation(src);
+						if (alt) {
+							const altArt = renderArtCached(lovely, alt.src);
+							if (altArt && altArt.plain.length > 0 && altArt.width <= innerWidth) {
+								canRender = true;
+							}
 						}
 					}
 					if (canRender) {
