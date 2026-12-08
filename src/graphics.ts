@@ -41,11 +41,12 @@ interface CachedPng {
 	widthPx: number;
 	heightPx: number;
 	imageId: number;
-	/** Logical CSS/display width in 1x pixels (used so 2x HiDPI PNGs keep natural cell size). */
-	cssWidthPx: number;
+	/** Target display width in the same pixel units as `getCellDimensions()`. */
+	displayWidthPx: number;
 }
 
-const RENDER_VERSION = "v1";
+const RENDER_VERSION = "v2";
+const MAX_PNG_WIDTH_PX = 3600;
 const MAX_MEMORY_CACHE = 64;
 const MAX_FAILED_KEYS = 256;
 const pngMemoryCache = new Map<string, CachedPng>();
@@ -331,7 +332,17 @@ function putMemoryCache(key: string, entry: CachedPng): void {
 	}
 }
 
-function readCachedPng(key: string, cssWidthPx: number): CachedPng | undefined {
+/**
+ * Oversampling factor for PNG rasterization relative to `getCellDimensions()`.
+ * - Terminals reporting 1x logical cell metrics (e.g. default 9x18 or iTerm2): 2x for Retina sharpness.
+ * - Terminals reporting 2x+ physical cell metrics via CSI 16t (e.g. Rex/Kitty/Ghostty on Retina): 1.25x
+ *   so strokes and CJK text stay crisp without halving logical display size.
+ */
+function getRasterOversample(cellHeightPx: number): number {
+	return cellHeightPx < 28 ? 2 : 1.25;
+}
+
+function readCachedPng(key: string, displayWidthPx: number): CachedPng | undefined {
 	const mem = pngMemoryCache.get(key);
 	if (mem) return mem;
 
@@ -347,7 +358,7 @@ function readCachedPng(key: string, cssWidthPx: number): CachedPng | undefined {
 			widthPx: dims.widthPx,
 			heightPx: dims.heightPx,
 			imageId: allocateImageId(),
-			cssWidthPx,
+			displayWidthPx,
 		};
 		putMemoryCache(key, entry);
 		return entry;
@@ -361,7 +372,7 @@ function storeCachedPng(
 	pngBuffer: Buffer,
 	widthPx: number,
 	heightPx: number,
-	cssWidthPx: number,
+	displayWidthPx: number,
 ): CachedPng {
 	const base64 = pngBuffer.toString("base64");
 	const entry: CachedPng = {
@@ -369,7 +380,7 @@ function storeCachedPng(
 		widthPx,
 		heightPx,
 		imageId: allocateImageId(),
-		cssWidthPx,
+		displayWidthPx,
 	};
 	putMemoryCache(key, entry);
 	try {
@@ -397,7 +408,7 @@ function formatTerminalImageLines(
 
 	const cell = getCellDimensions();
 	const safeMaxWidth = Math.max(4, Math.floor(maxWidthCells));
-	const naturalCols = Math.max(4, Math.ceil(entry.cssWidthPx / Math.max(1, cell.widthPx)));
+	const naturalCols = Math.max(4, Math.ceil(entry.displayWidthPx / Math.max(1, cell.widthPx)));
 	const targetCols = Math.min(safeMaxWidth, naturalCols);
 
 	const rendered = renderImage(
@@ -466,8 +477,10 @@ function buildMathSvgDocument(
 	mjx: MathJaxRunner,
 	texSource: string,
 	palette: GraphicsPalette,
-	maxPxWidth: number,
-): { svg: string; pxW: number; pxH: number; cssW: number; needsCjk: boolean } | null {
+	maxDisplayW: number,
+	cellHeightPx: number,
+	rasterOversample: number,
+): { svg: string; pxW: number; pxH: number; displayW: number; needsCjk: boolean } | null {
 	let rawSvg = mjx.convertToSvg(texSource, true);
 	if (rawSvg.includes("data-mjx-error")) {
 		const normalized = normalizeLatex(texSource);
@@ -484,28 +497,43 @@ function buildMathSvgDocument(
 	const [minX, minY, vbW, vbH] = parts as [number, number, number, number];
 	if (vbW <= 0 || vbH <= 0) return null;
 
-	// MathJax SVG uses 1000 units per em. At 2x HiDPI, 0.036 => 36px/em (18px CSS).
-	const baseScale = 0.036;
-	const padX = 24;
-	const padY = 14;
-	const idealPxW = Math.round(vbW * baseScale) + padX * 2;
-	const safeMaxPxW = Math.max(240, maxPxWidth);
-	const scale = idealPxW > safeMaxPxW ? (baseScale * (safeMaxPxW - padX * 2)) / Math.max(1, vbW * baseScale) : baseScale;
+	// MathJax SVG uses 1000 units per em. Scale 1em to ~1.15x terminal cell height so main
+	// math symbols match prose readability and nested sub/superscripts remain crisp.
+	const emInCellPx = Math.max(18, cellHeightPx * 1.15);
+	const baseDisplayScale = emInCellPx / 1000;
+	const displayPadX = Math.max(12, Math.round(cellHeightPx * 0.65));
+	const displayPadY = Math.max(8, Math.round(cellHeightPx * 0.42));
+	const idealDisplayW = vbW * baseDisplayScale + displayPadX * 2;
+	const safeMaxDisplayW = Math.max(160, maxDisplayW);
+	const displayScale =
+		idealDisplayW > safeMaxDisplayW
+			? (safeMaxDisplayW - displayPadX * 2) / Math.max(1, vbW)
+			: baseDisplayScale;
 
-	const pxW = Math.max(48, Math.round(vbW * scale) + padX * 2);
-	const pxH = Math.max(28, Math.round(vbH * scale) + padY * 2);
+	const displayW = Math.max(48, Math.round(vbW * displayScale + displayPadX * 2));
+	const displayH = Math.max(28, Math.round(vbH * displayScale + displayPadY * 2));
+
+	const effectiveOversample = Math.min(rasterOversample, MAX_PNG_WIDTH_PX / Math.max(1, displayW));
+	const padX = Math.round(displayPadX * effectiveOversample);
+	const padY = Math.round(displayPadY * effectiveOversample);
+	const svgScale = displayScale * effectiveOversample;
+	const pxW = Math.max(48, Math.round(displayW * effectiveOversample));
+	const pxH = Math.max(28, Math.round(displayH * effectiveOversample));
+	const radius = Math.max(6, Math.round(cellHeightPx * 0.28 * effectiveOversample));
+
+	const mathFg = palette.isDark ? mixHex(palette.fg, "#ffffff", 75) : palette.fg;
 	const inner = rawSvg
 		.replace(/^<svg[^>]*>/, "")
 		.replace(/<\/svg>$/, "")
-		.replace(/currentColor/g, palette.fg);
+		.replace(/currentColor/g, mathFg);
 
 	const fonts = discoverFonts();
 	const needsCjk = hasNonAsciiText(texSource);
 	const fontFamily = needsCjk ? fonts.cjkFamily : fonts.latinFamily;
 
-	const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${pxW}" height="${pxH}" viewBox="0 0 ${pxW} ${pxH}"><rect width="100%" height="100%" rx="8" fill="${palette.bg}"/><g transform="translate(${padX}, ${padY}) scale(${scale}) translate(${-minX}, ${-minY})" style="color:${palette.fg};fill:${palette.fg};font-family:'${fontFamily}',sans-serif">${inner}</g></svg>`;
+	const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${pxW}" height="${pxH}" viewBox="0 0 ${pxW} ${pxH}"><rect width="100%" height="100%" rx="${radius}" fill="${palette.bg}"/><g transform="translate(${padX}, ${padY}) scale(${svgScale}) translate(${-minX}, ${-minY})" style="color:${mathFg};fill:${mathFg};font-family:'${fontFamily}',sans-serif">${inner}</g></svg>`;
 
-	return { svg, pxW, pxH, cssW: Math.round(pxW / 2), needsCjk };
+	return { svg, pxW, pxH, displayW, needsCjk };
 }
 
 export interface MathImageOptions {
@@ -522,17 +550,22 @@ export function renderMathImage(texSource: string, options: MathImageOptions): T
 	if (!trimmed) return { status: "unavailable" };
 
 	const cell = getCellDimensions();
+	const cellW = Math.max(1, cell.widthPx);
+	const cellH = Math.max(1, cell.heightPx);
+	const rasterOversample = getRasterOversample(cellH);
 	const maxWidthCells = Math.max(8, Math.floor(options.maxWidthCells));
-	const maxPxWidth = Math.min(2000, maxWidthCells * Math.max(1, cell.widthPx) * 2);
-	const cacheKey = `math|${RENDER_VERSION}|${options.palette.key}|${maxPxWidth}|${trimmed}`;
+	const maxDisplayW = maxWidthCells * cellW;
+	const cacheKey = `math|${RENDER_VERSION}|${options.palette.key}|${cellH}|${maxDisplayW}|${trimmed}`;
 
 	// Fast hit: memory or disk cache.
 	let cached = pngMemoryCache.get(cacheKey);
 	if (!cached) {
-		// For disk hits, derive logical CSS width from PNG pixel width / 2.
 		const diskHit = readCachedPng(cacheKey, 0);
 		if (diskHit) {
-			diskHit.cssWidthPx = Math.round(diskHit.widthPx / 2);
+			diskHit.displayWidthPx =
+				diskHit.widthPx >= MAX_PNG_WIDTH_PX
+					? maxDisplayW
+					: Math.min(maxDisplayW, Math.round(diskHit.widthPx / rasterOversample));
 			cached = diskHit;
 		}
 	}
@@ -543,7 +576,7 @@ export function renderMathImage(texSource: string, options: MathImageOptions): T
 		if (!mjx || !resvgMod) return { status: "unavailable" };
 
 		try {
-			const built = buildMathSvgDocument(mjx, trimmed, options.palette, maxPxWidth);
+			const built = buildMathSvgDocument(mjx, trimmed, options.palette, maxDisplayW, cellH, rasterOversample);
 			if (!built) return { status: "unavailable" };
 
 			const resvg = new resvgMod.Resvg(built.svg, {
@@ -551,7 +584,7 @@ export function renderMathImage(texSource: string, options: MathImageOptions): T
 			});
 			const rendered = resvg.render();
 			const png = rendered.asPng();
-			cached = storeCachedPng(cacheKey, png, rendered.width, rendered.height, built.cssW);
+			cached = storeCachedPng(cacheKey, png, rendered.width, rendered.height, built.displayW);
 		} catch {
 			return { status: "unavailable" };
 		}
@@ -560,7 +593,7 @@ export function renderMathImage(texSource: string, options: MathImageOptions): T
 	const formatted = formatTerminalImageLines(
 		cached,
 		maxWidthCells,
-		options.maxHeightCells ?? 20,
+		options.maxHeightCells ?? 24,
 		options.indentCols ?? 0,
 	);
 	if (!formatted) return { status: "unavailable" };
@@ -577,29 +610,37 @@ export function renderMathImage(texSource: string, options: MathImageOptions): T
  */
 export function resolveBeautifulMermaidSvg(svg: string, palette: GraphicsPalette): string {
 	const { bg, fg, accent, muted, border, surface, isDark } = palette;
+	const crispFg = isDark ? mixHex(fg, "#ffffff", 70) : fg;
+	const crispBorder = isDark ? mixHex(crispFg, bg, 42) : mixHex(fg, bg, 40);
+	const crispLine = isDark ? mixHex(crispFg, bg, 72) : mixHex(fg, bg, 62);
+	const nodeFill = isDark ? mixHex(crispFg, bg, 11) : surface;
 	const vars: Record<string, string> = {
 		"--bg": bg,
-		"--fg": fg,
+		"--fg": crispFg,
 		"--accent": accent,
 		"--muted": muted,
-		"--border": border,
-		"--surface": surface,
-		"--_text": fg,
-		"--_text-sec": muted,
-		"--_text-muted": mixHex(fg, bg, 48),
-		"--_text-faint": mixHex(fg, bg, 30),
-		"--_line": mixHex(fg, bg, isDark ? 55 : 50),
+		"--border": crispBorder,
+		"--surface": nodeFill,
+		"--_text": crispFg,
+		"--_text-sec": mixHex(crispFg, bg, isDark ? 88 : 82),
+		"--_text-muted": mixHex(crispFg, bg, isDark ? 68 : 60),
+		"--_text-faint": mixHex(crispFg, bg, 40),
+		"--_line": crispLine,
 		"--_arrow": accent,
-		"--_node-fill": surface,
-		"--_node-stroke": border,
-		"--_group-fill": mixHex(fg, bg, isDark ? 2 : 3),
-		"--_group-hdr": mixHex(fg, bg, isDark ? 9 : 8),
-		"--_inner-stroke": mixHex(fg, bg, 18),
-		"--_key-badge": mixHex(fg, bg, 12),
+		"--_node-fill": nodeFill,
+		"--_node-stroke": crispBorder,
+		"--_group-fill": mixHex(crispFg, bg, isDark ? 4 : 3),
+		"--_group-hdr": mixHex(crispFg, bg, isDark ? 12 : 9),
+		"--_inner-stroke": mixHex(crispFg, bg, 24),
+		"--_key-badge": mixHex(crispFg, bg, 14),
 	};
 
 	let out = svg.replace(/@import\s+url\([^)]*\);?/g, "");
-	out = out.replace(/var\((--[a-zA-Z0-9_-]+)(?:,\s*[^)]+)?\)/g, (_m, name: string) => vars[name] ?? fg);
+	out = out.replace(/var\((--[a-zA-Z0-9_-]+)(?:,\s*[^)]+)?\)/g, (_m, name: string) => vars[name] ?? crispFg);
+	// Slightly thicken hairline strokes and strengthen node text weight for crisp terminal legibility.
+	out = out.replace(/stroke-width="0\.75"/g, 'stroke-width="1.2"');
+	out = out.replace(/stroke-width="1"/g, 'stroke-width="1.35"');
+	out = out.replace(/font-weight="500"/g, 'font-weight="600"');
 	out = out.replace(/(<svg\b[^>]*>)/, `$1<rect width="100%" height="100%" rx="8" fill="${bg}"/>`);
 	return out;
 }
@@ -659,16 +700,22 @@ export function renderMermaidImage(
 	if (!src) return { status: "unavailable" };
 
 	const cell = getCellDimensions();
+	const cellW = Math.max(1, cell.widthPx);
+	const cellH = Math.max(1, cell.heightPx);
+	const rasterOversample = getRasterOversample(cellH);
 	const maxWidthCells = Math.max(12, Math.floor(options.maxWidthCells));
-	const maxTargetPx = Math.min(2000, Math.max(480, maxWidthCells * Math.max(1, cell.widthPx) * 2));
-	const cacheKey = `mermaid|${RENDER_VERSION}|${options.palette.key}|${maxTargetPx}|${src}`;
+	const maxDisplayW = maxWidthCells * cellW;
+	const cacheKey = `mermaid|${RENDER_VERSION}|${options.palette.key}|${cellH}|${maxDisplayW}|${src}`;
 	if (failedImageKeys.has(cacheKey)) return { status: "unavailable" };
 
 	let cached = pngMemoryCache.get(cacheKey);
 	if (!cached) {
 		const diskHit = readCachedPng(cacheKey, 0);
 		if (diskHit) {
-			diskHit.cssWidthPx = Math.round(diskHit.widthPx / 2);
+			diskHit.displayWidthPx =
+				diskHit.widthPx >= MAX_PNG_WIDTH_PX
+					? maxDisplayW
+					: Math.min(maxDisplayW, Math.round(diskHit.widthPx / rasterOversample));
 			cached = diskHit;
 		}
 	}
@@ -683,7 +730,7 @@ export function renderMermaidImage(
 
 		let resolvedSvg: string;
 		let targetPngWidth: number;
-		let cssWidthPx: number;
+		let displayWidthPx: number;
 		try {
 			const rawSvg = renderMermaidSVG(src, {
 				bg: options.palette.bg,
@@ -693,11 +740,22 @@ export function renderMermaidImage(
 				border: options.palette.border,
 				surface: options.palette.surface,
 				font: fontFamily,
+				padding: 16,
+				nodeSpacing: 14,
+				layerSpacing: 26,
+				componentSpacing: 14,
 			});
 			resolvedSvg = resolveBeautifulMermaidSvg(rawSvg, options.palette);
 			const dims = extractSvgCssDimensions(resolvedSvg);
-			cssWidthPx = dims ? Math.round(dims.width) : Math.round(maxTargetPx / 2);
-			targetPngWidth = Math.min(maxTargetPx, Math.max(320, cssWidthPx * 2));
+			// beautiful-mermaid lays out node labels at 13 SVG units. Map 13 units -> ~0.72 * cellH
+			// so compact diagrams match terminal prose readability and wide diagrams fill the card.
+			const svgToCellPx = (cellH * 0.72) / 13;
+			const idealDisplayW = dims ? Math.round(dims.width * svgToCellPx) : maxDisplayW;
+			displayWidthPx = Math.min(maxDisplayW, Math.max(Math.round(cellW * 16), idealDisplayW));
+			targetPngWidth = Math.min(
+				MAX_PNG_WIDTH_PX,
+				Math.max(480, Math.round(displayWidthPx * rasterOversample)),
+			);
 		} catch {
 			markImageFailed(cacheKey);
 			return { status: "unavailable" };
@@ -719,7 +777,7 @@ export function renderMermaidImage(
 					.renderAsync(resolvedSvg, resvgOpts)
 					.then((rendered) => {
 						const png = rendered.asPng();
-						storeCachedPng(cacheKey, png, rendered.width, rendered.height, cssWidthPx);
+						storeCachedPng(cacheKey, png, rendered.width, rendered.height, displayWidthPx);
 					})
 					.catch(() => {
 						markImageFailed(cacheKey);
@@ -741,14 +799,14 @@ export function renderMermaidImage(
 			const resvg = new resvgMod.Resvg(resolvedSvg, resvgOpts);
 			const rendered = resvg.render();
 			const png = rendered.asPng();
-			cached = storeCachedPng(cacheKey, png, rendered.width, rendered.height, cssWidthPx);
+			cached = storeCachedPng(cacheKey, png, rendered.width, rendered.height, displayWidthPx);
 		} catch {
 			markImageFailed(cacheKey);
 			return { status: "unavailable" };
 		}
 	}
 
-	const defaultMaxRows = Math.min(34, Math.max(12, Math.round(maxWidthCells * 0.42)));
+	const defaultMaxRows = Math.min(48, Math.max(18, Math.round(maxWidthCells * 0.55)));
 	const formatted = formatTerminalImageLines(
 		cached,
 		maxWidthCells,

@@ -4,9 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+	getCellDimensions,
 	Markdown,
 	resetCapabilitiesCache,
 	setCapabilities,
+	setCellDimensions,
 	stripTerminalSequences,
 	visibleWidth,
 	type MarkdownTheme,
@@ -23,6 +25,8 @@ import { repairNestedFences } from "./fence-repair.ts";
 import {
 	clearGraphicsCache,
 	isClosedCodeFence,
+	renderMathImage,
+	renderMermaidImage,
 	resolveGraphicsPalette,
 	shouldUseMathImage,
 } from "./graphics.ts";
@@ -1282,5 +1286,75 @@ test("Kitty inline image rendering upgrades wide CJK Mermaid via async worker an
 	} finally {
 		resetCapabilitiesCache();
 		uninstall();
+	}
+});
+
+test("math and mermaid image cell dimensions are DPI-invariant across 1x logical and 2x Retina cells and disk cache hits", () => {
+	const prevCell = getCellDimensions();
+	const palette = resolveGraphicsPalette();
+	const tex = String.raw`\sum_{i=1}^{64} A_i B_i = \underbrace{(S_{\mathrm{E6M2}}^A \cdot S_{\mathrm{E6M2}}^B)}_{\text{提到最外面}} \times 2^{e_{2,g}^A + e_{2,g}^B}`;
+	const wideMermaid = [
+		"flowchart TD",
+		'  subgraph G1["Group 1"]',
+		'    A1["16-elem INT MAC"] --> B1["INT Sum"] --> M1["Multiplier #1"]',
+		'    S1["E4M3 Scale #1"] --> M1',
+		"  end",
+		'  subgraph G2["Group 2"]',
+		'    A2["16-elem INT MAC"] --> B2["INT Sum"] --> M2["Multiplier #2"]',
+		'    S2["E4M3 Scale #2"] --> M2',
+		"  end",
+		'  subgraph G3["Group 3"]',
+		'    A3["16-elem INT MAC"] --> B3["INT Sum"] --> M3["Multiplier #3"]',
+		'    S3["E4M3 Scale #3"] --> M3',
+		"  end",
+		'  subgraph G4["Group 4"]',
+		'    A4["16-elem INT MAC"] --> B4["INT Sum"] --> M4["Multiplier #4"]',
+		'    S4["E4M3 Scale #4"] --> M4',
+		"  end",
+		'  M1 --> ADD["FP Adder Tree"]',
+		"  M2 --> ADD",
+		"  M3 --> ADD",
+		"  M4 --> ADD",
+	].join("\n");
+
+	try {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+
+		// 1x logical fallback (9x18)
+		clearGraphicsCache();
+		setCellDimensions({ widthPx: 9, heightPx: 18 });
+		const math1x = renderMathImage(tex, { maxWidthCells: 120, palette });
+		const mermaid1x = renderMermaidImage(wideMermaid, "mermaid", { maxWidthCells: 120, palette });
+		assert.equal(math1x.status, "ready");
+		assert.equal(mermaid1x.status, "ready");
+
+		// 2x Retina physical pixels (20x40, as reported by Rex/Kitty/Ghostty via CSI 16t)
+		clearGraphicsCache();
+		setCellDimensions({ widthPx: 20, heightPx: 40 });
+		const math2x = renderMathImage(tex, { maxWidthCells: 120, palette });
+		const mermaid2x = renderMermaidImage(wideMermaid, "mermaid", { maxWidthCells: 120, palette });
+		assert.equal(math2x.status, "ready");
+		assert.equal(mermaid2x.status, "ready");
+
+		// Must not shrink by half on Retina: columns/rows should match 1x closely and fill wide cards.
+		assert.ok(Math.abs(math2x.columns - math1x.columns) <= 2, `math cols ${math2x.columns} vs ${math1x.columns}`);
+		assert.ok(Math.abs(math2x.rows - math1x.rows) <= 1, `math rows ${math2x.rows} vs ${math1x.rows}`);
+		assert.ok(math2x.columns >= 36 && math2x.rows >= 4, `math should render legibly large, got ${math2x.columns}x${math2x.rows}`);
+		assert.equal(mermaid2x.columns, 120, "wide 4-group mermaid should use full available card width");
+		assert.equal(mermaid1x.columns, 120, "wide 4-group mermaid should use full available card width at 1x");
+
+		// Disk cache hit (after clearing memory cache) must preserve identical cell dimensions.
+		clearGraphicsCache();
+		const mathDisk = renderMathImage(tex, { maxWidthCells: 120, palette });
+		const mermaidDisk = renderMermaidImage(wideMermaid, "mermaid", { maxWidthCells: 120, palette });
+		assert.equal(mathDisk.status, "ready");
+		assert.equal(mermaidDisk.status, "ready");
+		assert.equal(mathDisk.columns, math2x.columns);
+		assert.equal(mathDisk.rows, math2x.rows);
+		assert.equal(mermaidDisk.columns, mermaid2x.columns);
+		assert.equal(mermaidDisk.rows, mermaid2x.rows);
+	} finally {
+		setCellDimensions(prevCell);
+		resetCapabilitiesCache();
 	}
 });

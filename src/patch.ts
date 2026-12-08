@@ -725,9 +725,9 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 
 						const tryMermaidImg = () =>
 							renderMermaidImage(codeToken.text, codeToken.lang, {
-								maxWidthCells: innerWidth,
+								maxWidthCells: Math.max(12, width - 2),
 								palette: resolveGraphicsPalette(activeCtx?.ui?.theme),
-								indentCols: paddingX + 2,
+								indentCols: paddingX + 1,
 								onReady: () => {
 									this.invalidate();
 									requestRender();
