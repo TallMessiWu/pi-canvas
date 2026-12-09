@@ -22,6 +22,15 @@ import {
 	saveConfig,
 	type MarkdownRenderConfig,
 } from "./config.ts";
+import {
+	computeIntraLineDiff,
+	isDiffLang,
+	parseDiff,
+	renderDiffBox,
+	renderDiffLines,
+	resolveDiffPalette,
+	type DiffThemeLike,
+} from "./diff.ts";
 import { repairNestedFences } from "./fence-repair.ts";
 import {
 	clearGraphicsCache,
@@ -1451,3 +1460,299 @@ test("ScrollView resize anchor keeps scrolled-up reading position pinned when te
 		uninstall();
 	}
 });
+
+function createMockPiTheme(variant: "dark" | "light" = "dark"): DiffThemeLike {
+	const fgMap: Record<string, string> =
+		variant === "dark"
+			? {
+					toolDiffAdded: "\x1b[38;2;55;179;74m",
+					toolDiffRemoved: "\x1b[38;2;255;110;98m",
+					toolDiffContext: "\x1b[38;2;146;158;171m",
+					text: "\x1b[38;2;214;221;227m",
+					accent: "\x1b[38;2;79;158;255m",
+					muted: "\x1b[38;2;146;158;171m",
+					dim: "\x1b[38;2;113;113;122m",
+					success: "\x1b[38;2;55;179;74m",
+					error: "\x1b[38;2;255;110;98m",
+				}
+			: {
+					toolDiffAdded: "\x1b[38;2;0;90;22m",
+					toolDiffRemoved: "\x1b[38;2;168;20;23m",
+					toolDiffContext: "\x1b[38;2;62;74;86m",
+					text: "\x1b[38;2;30;37;42m",
+					accent: "\x1b[38;2;0;88;173m",
+					muted: "\x1b[38;2;62;74;86m",
+					dim: "\x1b[38;2;78;89;102m",
+					success: "\x1b[38;2;0;90;22m",
+					error: "\x1b[38;2;168;20;23m",
+				};
+	const bgMap: Record<string, string> =
+		variant === "dark"
+			? {
+					toolSuccessBg: "\x1b[48;2;15;42;36m",
+					toolErrorBg: "\x1b[48;2;38;20;24m",
+					toolPendingBg: "\x1b[48;2;28;32;51m",
+					selectedBg: "\x1b[48;2;26;68;128m",
+					userMessageBg: "\x1b[48;2;28;32;51m",
+				}
+			: {
+					toolSuccessBg: "\x1b[48;2;195;220;208m",
+					toolErrorBg: "\x1b[48;2;240;213;216m",
+					toolPendingBg: "\x1b[48;2;214;225;241m",
+					selectedBg: "\x1b[48;2;197;214;238m",
+					userMessageBg: "\x1b[48;2;214;225;241m",
+				};
+	return {
+		appearance: variant,
+		fg: (color, text) => `${fgMap[color] ?? ""}${text}\x1b[39m`,
+		bg: (color, text) => `${bgMap[color] ?? ""}${text}\x1b[49m`,
+		bold: (text) => `\x1b[1m${text}\x1b[22m`,
+		italic: (text) => `\x1b[3m${text}\x1b[23m`,
+		getFgAnsi: (color) => fgMap[color] ?? "",
+		getBgAnsi: (color) => bgMap[color] ?? "",
+		getColorMode: () => "truecolor",
+	};
+}
+
+test("diff blocks render with theme +/-/hunk backgrounds, dual line numbers, intra-line emphasis, and copy", async () => {
+	const piTheme = createMockPiTheme("dark");
+	const copied: string[] = [];
+	const config: MarkdownRenderConfig = { ...DEFAULT_CONFIG };
+	const uninstall = installMarkdownPatch({
+		getConfig: () => config,
+		getPillBgAnsi: () => "\x1b[48;2;28;32;51m",
+		getPiTheme: () => piTheme,
+		isFullscreen: () => true,
+		copy: async (text) => {
+			copied.push(text);
+		},
+		requestRender: () => {},
+	});
+
+	const rawDiff = [
+		"diff --git a/src/auth.ts b/src/auth.ts",
+		"index 1a2b3c4..5d6e7f8 100644",
+		"--- a/src/auth.ts",
+		"+++ b/src/auth.ts",
+		"@@ -42,5 +42,6 @@ export function verifyToken(token: string) {",
+		"   const decoded = decode(token);",
+		"-  if (!decoded) return false;",
+		"+  if (!decoded || decoded.expired) return false;",
+		'+  auditLog("verify", decoded.sub);',
+		"   return true;",
+		" }",
+	].join("\n");
+
+	try {
+		bumpRenderVersion();
+		const md = new Markdown(`\`\`\`diff\n${rawDiff}\n\`\`\``, 0, 0, createTestTheme());
+		const lines = md.render(80);
+		const plainLines = plain(lines);
+
+		assert.equal(isDiffLang("diff"), true);
+		assert.equal(isDiffLang("PATCH"), true);
+		assert.equal(isDiffLang("typescript"), false);
+
+		// Header displays file path and +2 -1 stats plus copy button.
+		assert.ok(plainLines[0]!.includes("diff · src/auth.ts"), plainLines[0]);
+		assert.ok(plainLines[0]!.includes("+2 -1"), plainLines[0]);
+		assert.ok(plainLines[0]!.includes("⧉ copy"), plainLines[0]);
+
+		// Locate hunk, context, remove, and add rows.
+		const hunkIdx = plainLines.findIndex((l) => l.includes("@@ -42,5 +42,6 @@"));
+		const ctxIdx = plainLines.findIndex((l) => l.includes("const decoded = decode(token);"));
+		const remIdx = plainLines.findIndex((l) => l.includes("if (!decoded) return false;"));
+		const addModIdx = plainLines.findIndex((l) => l.includes("decoded.expired"));
+		const addExtraIdx = plainLines.findIndex((l) => l.includes("auditLog"));
+
+		assert.ok(hunkIdx > 0 && ctxIdx > hunkIdx && remIdx > ctxIdx && addModIdx > remIdx && addExtraIdx > addModIdx);
+
+		// Verify theme background distinction:
+		// - hunk row uses toolPendingBg
+		assert.ok(lines[hunkIdx]!.includes("\x1b[48;2;28;32;51m"), "hunk row should use toolPendingBg");
+		// - context row has NO toolSuccessBg or toolErrorBg
+		assert.ok(!lines[ctxIdx]!.includes("\x1b[48;2;15;42;36m"), "context row must not use add bg");
+		assert.ok(!lines[ctxIdx]!.includes("\x1b[48;2;38;20;24m"), "context row must not use remove bg");
+		// - removed row uses toolErrorBg
+		assert.ok(lines[remIdx]!.includes("\x1b[48;2;38;20;24m"), "removed row should use toolErrorBg");
+		// - added rows use toolSuccessBg
+		assert.ok(lines[addModIdx]!.includes("\x1b[48;2;15;42;36m"), "added row should use toolSuccessBg");
+		assert.ok(lines[addExtraIdx]!.includes("\x1b[48;2;15;42;36m"), "extra added row should use toolSuccessBg");
+
+		// Verify intra-line word-diff emphasis appears on the paired modified line (`decoded.expired`)
+		// and does NOT appear on the unpaired extra added line (`auditLog`).
+		const palette = resolveDiffPalette(piTheme, createTestTheme());
+		assert.ok(palette.addEmphasisBgAnsi.length > 0);
+		assert.ok(
+			lines[addModIdx]!.includes(palette.addEmphasisBgAnsi),
+			"modified added line should highlight changed span with blended emphasis bg",
+		);
+		assert.ok(
+			!lines[addExtraIdx]!.includes(palette.addEmphasisBgAnsi),
+			"unpaired added line should keep uniform row bg",
+		);
+
+		// Verify dual line numbers from @@ -42,5 +42,6 @@.
+		assert.ok(plainLines[ctxIdx]!.includes("42 42 │"), plainLines[ctxIdx]);
+		assert.ok(plainLines[remIdx]!.includes("43    │ -"), plainLines[remIdx]);
+		assert.ok(plainLines[addModIdx]!.includes("   43 │ +"), plainLines[addModIdx]);
+		assert.ok(plainLines[addExtraIdx]!.includes("   44 │ +"), plainLines[addExtraIdx]);
+
+		// Every row fits width exactly.
+		for (const line of lines) {
+			assert.ok(visibleWidth(line) <= 80, `overflow: ${visibleWidth(line)} > 80`);
+		}
+
+		// Clicking copy copies the exact raw diff source.
+		const copyCol = plainLines[0]!.indexOf("⧉ copy");
+		assert.ok(copyCol >= 0);
+		const press: TuiMouseEvent = { type: "press", button: "left", x: copyCol + 1, y: 0 };
+		const click: TuiMouseEvent = { type: "click", button: "left", x: copyCol + 1, y: 0 };
+		md.handleMouse?.(press);
+		md.handleMouse?.(click);
+		await new Promise((r) => setTimeout(r, 10));
+		assert.deepEqual(copied, [rawDiff]);
+	} finally {
+		uninstall();
+	}
+});
+
+test("diff rendering handles bare snippets, light themes, narrow viewports, CJK wrapping, and outer bg preservation", () => {
+	const lightTheme = createMockPiTheme("light");
+	const darkTheme = createMockPiTheme("dark");
+	const mdTheme = createTestTheme();
+
+	// 1. Bare diff snippet without @@ headers (informal context without leading space):
+	const bare = [
+		"const timeout = 3000;",
+		"-const retries = 2;",
+		"+const retries = 5;",
+		"const message = \"你好世界，这是一个很长的中文差异行用于测试宽字符换行与背景色连续性\";",
+	].join("\n");
+
+	const lightBox = renderDiffBox({
+		code: bare,
+		lang: "diff",
+		width: 44,
+		theme: mdTheme,
+		piTheme: lightTheme,
+	})!;
+	const lightPlain = plain(lightBox);
+	// No fake line numbers invented when @@ headers are absent.
+	assert.ok(!lightPlain.some((l) => /\d+\s+\d+\s+│/.test(l)));
+	// Light theme toolSuccessBg / toolErrorBg are applied.
+	const remRow = lightBox.find((l) => stripTerminalSequences(l).includes("retries = 2"))!;
+	const addRow = lightBox.find((l) => stripTerminalSequences(l).includes("retries = 5"))!;
+	const ctxRow = lightBox.find((l) => stripTerminalSequences(l).includes("timeout = 3000"))!;
+	assert.ok(remRow.includes("\x1b[48;2;240;213;216m"), "light theme remove row should use toolErrorBg");
+	assert.ok(addRow.includes("\x1b[48;2;195;220;208m"), "light theme add row should use toolSuccessBg");
+	assert.ok(!ctxRow.includes("\x1b[48;2;195;220;208m") && !ctxRow.includes("\x1b[48;2;240;213;216m"));
+
+	// Width safety across narrow and wide viewports with CJK.
+	for (const width of [20, 28, 44, 72]) {
+		const rendered = renderDiffBox({
+			code: bare,
+			lang: "diff",
+			width,
+			theme: mdTheme,
+			piTheme: lightTheme,
+		})!;
+		for (const line of rendered) {
+			assert.ok(visibleWidth(line) <= width, `width=${width} overflow: ${visibleWidth(line)}`);
+		}
+	}
+
+	// 2. Preserve outer message background (e.g. userMessageBg) without emitting \x1b[49m before right border.
+	const outerBg = "\x1b[48;2;28;32;51m";
+	const preservedBox = renderDiffBox({
+		code: " a\n-oldVal\n+newVal",
+		lang: "diff",
+		width: 40,
+		theme: mdTheme,
+		piTheme: darkTheme,
+		preserveOuterBg: true,
+		outerBgAnsi: outerBg,
+	})!;
+	const preservedAdd = preservedBox.find((l) => stripTerminalSequences(l).includes("newVal"))!;
+	assert.ok(preservedAdd.includes("\x1b[48;2;15;42;36m"), "inner add bg should still render");
+	assert.ok(!preservedAdd.includes("\x1b[49m"), "must restore outerBg instead of emitting \\x1b[49m");
+	assert.ok(
+		preservedAdd.includes(`${outerBg}\x1b[38;2;28;45;68m│`),
+		"right border should restore outer message bg",
+	);
+
+	// 3. Edge cases in parseDiff: `----` inside a hunk is a removed line, not a file header.
+	const frontmatterDiff = [
+		"@@ -1,3 +1,3 @@",
+		" title: demo",
+		"----",
+		"+====",
+		"\\ No newline at end of file",
+	].join("\n");
+	const parsed = parseDiff(frontmatterDiff);
+	assert.equal(parsed.lines[0]?.kind, "hunk");
+	assert.equal(parsed.lines[1]?.kind, "context");
+	assert.equal(parsed.lines[2]?.kind, "remove");
+	assert.equal(parsed.lines[2]?.content, "---");
+	assert.equal(parsed.lines[3]?.kind, "add");
+	assert.equal(parsed.lines[3]?.content, "====");
+	assert.equal(parsed.lines[4]?.kind, "no-newline");
+
+	// 4. Intra-line diff skips completely unrelated lines.
+	const unrelated = computeIntraLineDiff("const alpha = 1;", "return fetchUsers(ctx);");
+	assert.deepEqual(unrelated.oldSpans, []);
+	assert.deepEqual(unrelated.newSpans, []);
+
+	// 5. Borderless renderDiffLines when codeBoxes is false still applies +/- backgrounds safely.
+	const borderless = renderDiffLines({
+		code: " keep\n-drop\n+add",
+		lang: "diff",
+		width: 30,
+		theme: mdTheme,
+		piTheme: darkTheme,
+	});
+	assert.equal(borderless.length, 3);
+	assert.ok(borderless[1]!.includes("\x1b[48;2;38;20;24m"));
+	assert.ok(borderless[2]!.includes("\x1b[48;2;15;42;36m"));
+	for (const line of borderless) {
+		assert.ok(visibleWidth(line) <= 30);
+	}
+});
+
+test("diffs feature toggle disables rich diff rendering cleanly and persists in config", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-md-render-diff-cfg-"));
+	try {
+		const cfgPath = join(dir, "config.json");
+		saveConfig({ ...DEFAULT_CONFIG, diffs: false }, cfgPath);
+		const loaded = loadConfig(cfgPath);
+		assert.equal(loaded.diffs, false);
+		assert.equal(normalizeConfig({}).diffs, true);
+
+		const piTheme = createMockPiTheme("dark");
+		let cfg: MarkdownRenderConfig = { ...DEFAULT_CONFIG, diffs: false };
+		const uninstall = installMarkdownPatch({
+			getConfig: () => cfg,
+			getPillBgAnsi: () => "",
+			getPiTheme: () => piTheme,
+		});
+		try {
+			bumpRenderVersion();
+			const md = new Markdown("```diff\n-old\n+new\n```", 0, 0, createTestTheme());
+			const disabledLines = md.render(50);
+			// Plain codeBox without diff row backgrounds or +1 -1 stats.
+			assert.ok(!disabledLines.some((l) => l.includes("\x1b[48;2;15;42;36m")));
+			assert.ok(!plain(disabledLines)[0]!.includes("+1 -1"));
+
+			cfg = { ...DEFAULT_CONFIG, diffs: true };
+			bumpRenderVersion();
+			const enabledLines = md.render(50);
+			assert.ok(enabledLines.some((l) => l.includes("\x1b[48;2;15;42;36m")));
+			assert.ok(plain(enabledLines)[0]!.includes("+1 -1"));
+		} finally {
+			uninstall();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+

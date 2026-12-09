@@ -71,12 +71,20 @@ export function languageLabel(lang: string | undefined): string {
 	return lang.trim().split(/\s+/, 1)[0] ?? "";
 }
 
+export type FrameLine = string | { text: string; bgAnsi?: string };
+
+export interface TitleSuffix {
+	text: string;
+	styled: string;
+}
+
 function buildTopBorder(
 	width: number,
 	title: string,
 	buttons: BoxButton[],
 	border: (text: string) => string,
 	styleTitle: (text: string) => string,
+	titleSuffix?: TitleSuffix,
 ): string {
 	// Outer corners take 2 columns: "╭" + inner + "╮".
 	const innerSpan = Math.max(2, width - 2);
@@ -100,19 +108,28 @@ function buildTopBorder(
 		}
 	}
 
-	// Left-side title: "─ <title> "
+	// Left-side title: "─ <title> [suffix] "
 	let leftRendered = "";
 	let leftWidth = 0;
 	if (title.length > 0) {
-		const maxTitleWidth = innerSpan - rightWidth - 4; // room for "─ ", " ", and at least 1 fill dash
-		if (maxTitleWidth >= 3) {
+		const maxLeftWidth = innerSpan - rightWidth - 4; // room for "─ ", " ", and at least 1 fill dash
+		if (maxLeftWidth >= 3) {
+			const suffixW = titleSuffix ? visibleWidth(titleSuffix.text) : 0;
+			const useSuffix =
+				Boolean(titleSuffix && suffixW > 0) && maxLeftWidth >= suffixW + 5; // keep >=3 cols for title + "  " gap
+			const maxTitleWidth = useSuffix ? maxLeftWidth - suffixW - 2 : maxLeftWidth;
 			const clipped =
 				visibleWidth(title) > maxTitleWidth
 					? truncateToWidth(title, maxTitleWidth, "…")
 					: title;
 			const clippedWidth = visibleWidth(clipped);
-			leftRendered = `${border("─")} ${styleTitle(clipped)} `;
-			leftWidth = 2 + clippedWidth + 1;
+			if (useSuffix && titleSuffix) {
+				leftRendered = `${border("─")} ${styleTitle(clipped)}  ${titleSuffix.styled} `;
+				leftWidth = 2 + clippedWidth + 2 + suffixW + 1;
+			} else {
+				leftRendered = `${border("─")} ${styleTitle(clipped)} `;
+				leftWidth = 2 + clippedWidth + 1;
+			}
 		}
 	}
 
@@ -126,6 +143,8 @@ function padInteriorLine(
 	innerWidth: number,
 	border: (text: string) => string,
 	preserveOuterBg: boolean,
+	rowBg?: string,
+	outerBgAnsi?: string,
 ): string {
 	let safe = content;
 	const w = visibleWidth(safe);
@@ -133,6 +152,11 @@ function padInteriorLine(
 		safe = truncateToWidth(safe, innerWidth, "");
 	}
 	const pad = Math.max(0, innerWidth - visibleWidth(safe));
+	if (rowBg) {
+		const resetInner = "\x1b[39;22;23;24;29m";
+		const bgRestore = preserveOuterBg ? (outerBgAnsi ?? "") : "\x1b[49m";
+		return `${border("│")}${rowBg} ${safe}${resetInner}${rowBg}${" ".repeat(pad)} ${bgRestore}${border("│")}`;
+	}
 	// Reset inner styles before padding/right border without nuking an enclosing message background.
 	const reset = preserveOuterBg ? "\x1b[39;22;23;24;29m" : "\x1b[39;49;22;23;24;29m";
 	return `${border("│")} ${safe}${reset}${" ".repeat(pad)} ${border("│")}`;
@@ -141,16 +165,20 @@ function padInteriorLine(
 export interface FrameOptions {
 	width: number;
 	title: string;
-	bodyLines: string[];
+	bodyLines: FrameLine[];
 	buttons: BoxButton[];
 	border: (text: string) => string;
 	styleTitle: (text: string) => string;
+	/** Optional pre-styled badge rendered right after the title (e.g. diff `+3 -1` stats). */
+	titleSuffix?: TitleSuffix;
 	/** Add a subtle blank line at top/bottom inside the frame (great for Markdown preview cards). */
 	padVertical?: boolean;
 	/** Whether to wrap body lines to innerWidth (true for raw code; false for pre-wrapped Markdown). */
 	wrapBody?: boolean;
 	/** Keep enclosing background (e.g. userMessageBg) intact across padding and right border. */
 	preserveOuterBg?: boolean;
+	/** Explicit ANSI background sequence to restore before the right border when preserveOuterBg is true and rows use custom row backgrounds. */
+	outerBgAnsi?: string;
 }
 
 export function renderFrame(options: FrameOptions): string[] | undefined {
@@ -161,9 +189,11 @@ export function renderFrame(options: FrameOptions): string[] | undefined {
 		buttons,
 		border,
 		styleTitle,
+		titleSuffix,
 		padVertical = false,
 		wrapBody = false,
 		preserveOuterBg = false,
+		outerBgAnsi,
 	} = options;
 
 	if (width < MIN_BOX_WIDTH) return undefined;
@@ -171,30 +201,32 @@ export function renderFrame(options: FrameOptions): string[] | undefined {
 	if (innerWidth < 4) return undefined;
 
 	const lines: string[] = [];
-	lines.push(buildTopBorder(width, title, buttons, border, styleTitle));
+	lines.push(buildTopBorder(width, title, buttons, border, styleTitle, titleSuffix));
 
 	if (padVertical) {
-		lines.push(padInteriorLine("", innerWidth, border, preserveOuterBg));
+		lines.push(padInteriorLine("", innerWidth, border, preserveOuterBg, undefined, outerBgAnsi));
 	}
 
-	const sourceLines = bodyLines.length > 0 ? bodyLines : [""];
-	for (const rawLine of sourceLines) {
+	const sourceLines: FrameLine[] = bodyLines.length > 0 ? bodyLines : [""];
+	for (const entry of sourceLines) {
+		const rawLine = typeof entry === "string" ? entry : entry.text;
+		const rowBg = typeof entry === "string" ? undefined : entry.bgAnsi;
 		if (wrapBody) {
 			const wrapped = wrapTextWithAnsi(rawLine, innerWidth);
 			if (wrapped.length === 0) {
-				lines.push(padInteriorLine("", innerWidth, border, preserveOuterBg));
+				lines.push(padInteriorLine("", innerWidth, border, preserveOuterBg, rowBg, outerBgAnsi));
 			} else {
 				for (const segment of wrapped) {
-					lines.push(padInteriorLine(segment, innerWidth, border, preserveOuterBg));
+					lines.push(padInteriorLine(segment, innerWidth, border, preserveOuterBg, rowBg, outerBgAnsi));
 				}
 			}
 		} else {
-			lines.push(padInteriorLine(rawLine, innerWidth, border, preserveOuterBg));
+			lines.push(padInteriorLine(rawLine, innerWidth, border, preserveOuterBg, rowBg, outerBgAnsi));
 		}
 	}
 
 	if (padVertical) {
-		lines.push(padInteriorLine("", innerWidth, border, preserveOuterBg));
+		lines.push(padInteriorLine("", innerWidth, border, preserveOuterBg, undefined, outerBgAnsi));
 	}
 
 	lines.push(border(`╰${"─".repeat(Math.max(0, width - 2))}╯`));

@@ -22,6 +22,7 @@ import {
 } from "./box.ts";
 import { normalizeInlineHtmlTokens, parseCallout, renderCallout } from "./callout.ts";
 import type { MarkdownRenderConfig } from "./config.ts";
+import { isDiffLang, renderDiffBox, renderDiffLines, type DiffThemeLike } from "./diff.ts";
 import { isMarkdownLang } from "./fence-repair.ts";
 import {
 	isClosedCodeFence,
@@ -174,6 +175,8 @@ export type SemanticColor = "accent" | "success" | "warning" | "error";
 export interface PatchRuntime {
 	getConfig: () => MarkdownRenderConfig;
 	getPillBgAnsi: () => string;
+	/** Optional live Pi theme accessor for theme-native diff/diagram palette resolution. */
+	getPiTheme?: () => DiffThemeLike | undefined;
 	/** Optional theme-aware stylers for secondary UI text (code box titles, buttons, H4 marker) and copy feedback. */
 	styleMuted?: (text: string, mdTheme: MarkdownTheme) => string;
 	styleSuccess?: (text: string, mdTheme: MarkdownTheme) => string;
@@ -211,6 +214,19 @@ export function defaultIsFullscreen(): boolean {
 
 function isEffectiveBgAnsi(ansi: string | undefined): ansi is string {
 	return Boolean(ansi) && ansi !== "\x1b[49m" && ansi !== "\x1b[0m";
+}
+
+function extractOuterBgAnsi(bgColor?: (text: string) => string): string {
+	if (typeof bgColor !== "function") return "";
+	try {
+		const probe = bgColor("\x00");
+		const idx = probe.indexOf("\x00");
+		if (idx <= 0) return "";
+		const prefix = probe.slice(0, idx);
+		return isEffectiveBgAnsi(prefix) ? prefix : "";
+	} catch {
+		return "";
+	}
 }
 
 export function defaultPillBgAnsi(): string {
@@ -474,6 +490,7 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 	}
 
 	const onlyTranscript = runtime.onlyTranscriptMarkdown === true;
+	const getPiTheme = runtime.getPiTheme ?? (() => activeCtx?.ui?.theme);
 	const styleMuted = runtime.styleMuted ?? defaultStyleMuted;
 	const styleSuccess = runtime.styleSuccess ?? defaultStyleSuccess;
 	const styleSemantic = runtime.styleSemantic ?? defaultStyleSemantic;
@@ -686,6 +703,7 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 				const isMd = isMarkdownLang(codeToken.lang);
 				const isMermaid = isMermaidLang(codeToken.lang);
 				const isMath = isMathLang(codeToken.lang);
+				const isDiff = isDiffLang(codeToken.lang);
 
 				rootState.blocks.set(blockId, {
 					code: codeToken.text,
@@ -698,6 +716,9 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 				const innerWidth = width - 4;
 				const paddingX = typeof this.paddingX === "number" ? this.paddingX : 0;
 				const preserveOuterBg = Boolean(this.defaultTextStyle?.bgColor);
+				const outerBgAnsi = preserveOuterBg
+					? extractOuterBgAnsi(this.defaultTextStyle?.bgColor)
+					: "";
 				const styleCodeTitle = (t: string) => styleMuted(t, this.theme);
 
 				const makeCopyButton = (): BoxButton => {
@@ -1065,6 +1086,40 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 					}
 
 					return slot!.original.renderToken.call(this, token, width, nextTokenType, styleContext);
+				}
+
+				if (isDiff && config.diffs) {
+					const piTheme = getPiTheme();
+					if (config.codeBoxes) {
+						const buttons: BoxButton[] = full ? [makeCopyButton()] : [];
+						const boxed = renderDiffBox({
+							code: codeToken.text,
+							lang: codeToken.lang,
+							width,
+							theme: this.theme,
+							piTheme,
+							buttons,
+							styleTitle: styleCodeTitle,
+							preserveOuterBg,
+							outerBgAnsi,
+						});
+						if (boxed) {
+							if (nextTokenType && nextTokenType !== "space") boxed.push("");
+							return boxed;
+						}
+					} else {
+						const rendered = renderDiffLines({
+							code: codeToken.text,
+							lang: codeToken.lang,
+							width,
+							theme: this.theme,
+							piTheme,
+							preserveOuterBg,
+							outerBgAnsi,
+						});
+						if (nextTokenType && nextTokenType !== "space") rendered.push("");
+						return rendered;
+					}
 				}
 
 				if (config.codeBoxes) {

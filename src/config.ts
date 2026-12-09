@@ -21,6 +21,8 @@ export interface MarkdownRenderConfig {
 	inlineCodePills: boolean;
 	/** Draw rounded boxes with language labels and copy buttons for fenced code blocks. */
 	codeBoxes: boolean;
+	/** Render fenced ```diff / ```patch blocks with theme-colored +/- row backgrounds, line numbers, and intra-line highlights. */
+	diffs: boolean;
 	/** Auto-repair mismatched nested fences inside ```markdown blocks before lexing. */
 	repairNestedFences: boolean;
 	/** Render Mermaid diagrams (including nested blocks, dialect fences, and LR->TD auto-reflow). */
@@ -46,6 +48,7 @@ export const DEFAULT_CONFIG: Readonly<MarkdownRenderConfig> = Object.freeze({
 	richProse: true,
 	inlineCodePills: true,
 	codeBoxes: true,
+	diffs: true,
 	repairNestedFences: true,
 	mermaid: true,
 	math: true,
@@ -85,6 +88,7 @@ export function normalizeConfig(raw: unknown): MarkdownRenderConfig {
 		inlineCodePills:
 			typeof src.inlineCodePills === "boolean" ? src.inlineCodePills : DEFAULT_CONFIG.inlineCodePills,
 		codeBoxes: typeof src.codeBoxes === "boolean" ? src.codeBoxes : DEFAULT_CONFIG.codeBoxes,
+		diffs: typeof src.diffs === "boolean" ? src.diffs : DEFAULT_CONFIG.diffs,
 		repairNestedFences:
 			typeof src.repairNestedFences === "boolean"
 				? src.repairNestedFences
@@ -120,6 +124,7 @@ export function formatConfigSummary(config: MarkdownRenderConfig): string {
 		`prose=${config.richProse ? "on" : "off"}`,
 		`pills=${config.inlineCodePills ? "on" : "off"}`,
 		`boxes=${config.codeBoxes ? "on" : "off"}`,
+		`diffs=${config.diffs ? "on" : "off"}`,
 		`mermaid=${config.mermaid ? "on" : "off"}`,
 		`math=${config.math ? "on" : "off"}`,
 		`callouts=${config.callouts ? "on" : "off"}`,

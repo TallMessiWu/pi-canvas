@@ -99,6 +99,12 @@ export default function piMarkdownRender(pi: ExtensionAPI): void {
 				{ value: "pills off", label: "pills off", description: "Disable inline code background pills" },
 				{ value: "boxes on", label: "boxes on", description: "Rounded boxes for code blocks" },
 				{ value: "boxes off", label: "boxes off", description: "Use Pi's default code fences" },
+				{
+					value: "diff on",
+					label: "diff on",
+					description: "Theme-colored +/- backgrounds, line numbers, and word diff highlights",
+				},
+				{ value: "diff off", label: "diff off", description: "Render ```diff blocks as plain code" },
 				{ value: "mermaid on", label: "mermaid on", description: "Render Mermaid diagrams and dialects" },
 				{ value: "mermaid off", label: "mermaid off", description: "Disable Mermaid card rendering" },
 				{ value: "math on", label: "math on", description: "Enhanced LaTeX inline/display/fenced math" },
@@ -200,6 +206,8 @@ export default function piMarkdownRender(pi: ExtensionAPI): void {
 				case "prose":
 				case "pills":
 				case "boxes":
+				case "diff":
+				case "diffs":
 				case "mermaid":
 				case "math":
 				case "callouts":
@@ -208,6 +216,8 @@ export default function piMarkdownRender(pi: ExtensionAPI): void {
 						prose: "richProse",
 						pills: "inlineCodePills",
 						boxes: "codeBoxes",
+						diff: "diffs",
+						diffs: "diffs",
 						mermaid: "mermaid",
 						math: "math",
 						callouts: "callouts",
@@ -227,7 +237,7 @@ export default function piMarkdownRender(pi: ExtensionAPI): void {
 				}
 				default:
 					ctx.ui.notify(
-						"Usage: /md-render [status|on|off|depth <0..5>|prose|pills|boxes|mermaid|math|callouts|images <auto|always|off>|repair|reset]",
+						"Usage: /md-render [status|on|off|depth <0..5>|prose|pills|boxes|diff|mermaid|math|callouts|images <auto|always|off>|repair|reset]",
 						"warning",
 					);
 			}
@@ -239,6 +249,15 @@ export { repairNestedFences, isMarkdownLang } from "./fence-repair.ts";
 export { DEFAULT_CONFIG, loadConfig, saveConfig, normalizeConfig } from "./config.ts";
 export { installMarkdownPatch } from "./patch.ts";
 export { renderCodeBox, renderImageCard, renderMarkdownPreviewCard, renderRichPreviewCard, stripMarkers } from "./box.ts";
+export {
+	computeIntraLineDiff,
+	detectLanguageFromPath,
+	isDiffLang,
+	parseDiff,
+	renderDiffBox,
+	renderDiffLines,
+	resolveDiffPalette,
+} from "./diff.ts";
 export { isMathLang, normalizeLatex, preprocessMarkdownMath, renderEnhancedLatex } from "./math.ts";
 export { isMermaidLang, renderMermaidDiagram, stripRedundantMermaidWarnings } from "./mermaid.ts";
 export { parseCallout, normalizeInlineHtmlTokens } from "./callout.ts";

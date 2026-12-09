@@ -9,6 +9,7 @@ Rich inline Markdown rendering for the [Pi](https://pi.dev) coding-agent TUI:
 - **GitHub callouts & inline HTML** — renders `> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]` alerts with colored left bars and semantic icons, plus `<br>`, `<sup>`, `<sub>`, and `<kbd>` inline tags.
 - **Recursive ```` ```markdown ```` preview cards** — fenced `markdown` / `md` / `gfm` / `mdx` blocks render directly as formatted Markdown inside rounded preview cards (including nested syntax-highlighted code blocks, Mermaid diagrams, math formulas, and callouts inside them), with clickable `raw`/`preview` toggle and `⧉ copy` (copies exact raw Markdown source).
 - **Rounded code boxes** — non-markdown fenced code blocks render in rounded cards with language label, syntax highlighting, clean wrapping, and click-to-copy.
+- **Theme-aware diff rendering** — fenced ```` ```diff ```` / ```` ```patch ```` blocks render with full-width theme backgrounds (`toolSuccessBg` for `+`, `toolErrorBg` for `-`, `toolPendingBg` for `@@` hunk headers, and clean canvas contrast for unchanged context lines), dual old/new line numbers parsed from `@@` headers, file path & `+N -M` header stats, syntax highlighting when a file path or language hint is present, and subtle intra-line word-diff emphasis on paired edits.
 - **Nested fence auto-repair** — safely promotes mismatched outer ```` ```markdown ```` fences when a model embeds ```` ```python ```` / ```` ```mermaid ```` / ```` ```suggestion ```` inside a 3-backtick markdown block, preventing the rest of the reply from collapsing into a raw code block.
 - **Compatible with `pi-cc-extensions`** — chains `Markdown.prototype.handleMouse` cleanly, never touches `renderTable` or `AssistantMessageComponent.prototype.updateContent`, and protects pre-rendered Mermaid diagrams from pill background bleed and wrapping corruption.
 
@@ -38,6 +39,7 @@ Then run `/reload` inside Pi.
 | `/md-render prose [on\|off]` | Toggle clean headings and bullets |
 | `/md-render pills [on\|off]` | Toggle inline code background pills |
 | `/md-render boxes [on\|off]` | Toggle rounded code boxes |
+| `/md-render diff [on\|off]` | Toggle theme-colored diff rendering |
 | `/md-render mermaid [on\|off]` | Toggle Mermaid diagram rendering |
 | `/md-render math [on\|off]` | Toggle enhanced LaTeX / math rendering |
 | `/md-render callouts [on\|off]` | Toggle GitHub callout alerts & inline HTML tags |
