@@ -1,20 +1,23 @@
 {
-  "name": "pi-markdown-render",
+  "name": "pi-canvas",
   "version": "0.1.0",
-  "description": "Rich inline Markdown rendering for Pi TUI: clean headings and bullets, inline code pills, rounded code cards with click-to-copy, recursive markdown-block preview cards, Mermaid diagrams, enhanced LaTeX math, GitHub callouts, and nested-fence repair",
+  "description": "Rich TUI rendering canvas for Pi: clean typography & CJK wrapping, inline code pills, rounded code cards with click-to-copy, GitHub-style theme-aware diffs with syntax highlighting, Mermaid diagrams, enhanced LaTeX math, Kitty/iTerm2 HiDPI inline images, GitHub callouts, recursive markdown preview cards, and ScrollView resize anchoring",
   "license": "MIT",
   "type": "module",
   "repository": {
     "type": "git",
-    "url": "https://github.com/TallMessiWu/pi-markdown-render.git"
+    "url": "https://github.com/TallMessiWu/pi-canvas.git"
   },
   "keywords": [
     "pi-package",
     "pi-extension",
+    "pi-canvas",
     "markdown",
+    "diff",
     "mermaid",
     "latex",
     "math",
+    "kitty-graphics",
     "code-blocks",
     "terminal",
     "tui"

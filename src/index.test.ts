@@ -142,7 +142,7 @@ test("repairNestedFences leaves non-markdown blocks and incomplete streaming blo
 });
 
 test("config load/save roundtrips and normalizes invalid fields", () => {
-	const dir = mkdtempSync(join(tmpdir(), "pi-md-render-"));
+	const dir = mkdtempSync(join(tmpdir(), "pi-canvas-"));
 	try {
 		const file = join(dir, "config.json");
 		assert.deepEqual(loadConfig(file), DEFAULT_CONFIG);
@@ -1044,7 +1044,7 @@ test("GitHub callouts and safe inline HTML render cleanly without touching inlin
 });
 
 test("feature toggles disable mermaid, math, and callouts independently and persist in config", () => {
-	const dir = mkdtempSync(join(tmpdir(), "pi-md-render-toggles-"));
+	const dir = mkdtempSync(join(tmpdir(), "pi-canvas-toggles-"));
 	try {
 		const file = join(dir, "config.json");
 		saveConfig({ ...DEFAULT_CONFIG, mermaid: false, math: false, callouts: false }, file);
@@ -1724,7 +1724,7 @@ test("diff rendering handles bare snippets, light themes, narrow viewports, CJK 
 });
 
 test("diffs feature toggle disables rich diff rendering cleanly and persists in config", () => {
-	const dir = mkdtempSync(join(tmpdir(), "pi-md-render-diff-cfg-"));
+	const dir = mkdtempSync(join(tmpdir(), "pi-canvas-diff-cfg-"));
 	try {
 		const cfgPath = join(dir, "config.json");
 		saveConfig({ ...DEFAULT_CONFIG, diffs: false }, cfgPath);

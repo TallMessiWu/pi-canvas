@@ -54,11 +54,11 @@ import {
 import { installScrollResizeAnchor } from "./scroll-anchor.ts";
 import { wrapRichAnsi } from "./wrap.ts";
 
-const SLOT_KEY = Symbol.for("pi.markdown-render.slot.v1");
-const STATE_KEY = Symbol.for("pi.markdown-render.state.v1");
-const DEPTH_KEY = Symbol.for("pi.markdown-render.depth.v1");
-const ROOT_STATE_KEY = Symbol.for("pi.markdown-render.root-state.v1");
-const PILL_WRAPPED_KEY = Symbol.for("pi.markdown-render.pill-wrapped.v1");
+const SLOT_KEY = Symbol.for("pi.canvas.slot.v1");
+const STATE_KEY = Symbol.for("pi.canvas.state.v1");
+const DEPTH_KEY = Symbol.for("pi.canvas.depth.v1");
+const ROOT_STATE_KEY = Symbol.for("pi.canvas.root-state.v1");
+const PILL_WRAPPED_KEY = Symbol.for("pi.canvas.pill-wrapped.v1");
 
 const COPIED_FEEDBACK_MS = 1500;
 
@@ -198,7 +198,7 @@ export interface PatchRuntime {
 	feedbackMs?: number;
 }
 
-const VERSION_KEY = Symbol.for("pi.markdown-render.version.v1");
+const VERSION_KEY = Symbol.for("pi.canvas.version.v1");
 
 let activeTui: TUI | undefined;
 let activeCtx: ExtensionContext | undefined;

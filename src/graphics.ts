@@ -327,7 +327,7 @@ function buildResvgFontOption(needsCjk: boolean): Record<string, unknown> {
 // ============================================================================
 
 function getCacheDir(): string {
-	return join(homedir(), ".pi", "cache", "pi-markdown-render", RENDER_VERSION);
+	return join(homedir(), ".pi", "cache", "pi-canvas", RENDER_VERSION);
 }
 
 function hashCacheKey(key: string): string {

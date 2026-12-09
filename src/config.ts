@@ -59,6 +59,11 @@ export const DEFAULT_CONFIG: Readonly<MarkdownRenderConfig> = Object.freeze({
 
 export function getConfigPath(): string {
 	const agentDir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+	return join(agentDir, "pi-canvas.json");
+}
+
+function getLegacyConfigPath(): string {
+	const agentDir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
 	return join(agentDir, "pi-markdown-render.json");
 }
 
@@ -101,10 +106,15 @@ export function normalizeConfig(raw: unknown): MarkdownRenderConfig {
 	};
 }
 
-export function loadConfig(configPath: string = getConfigPath()): MarkdownRenderConfig {
+export function loadConfig(configPath?: string): MarkdownRenderConfig {
+	const resolvedPath = configPath ?? getConfigPath();
 	try {
-		if (!existsSync(configPath)) return { ...DEFAULT_CONFIG };
-		const parsed = JSON.parse(readFileSync(configPath, "utf8"));
+		const pathToRead =
+			!existsSync(resolvedPath) && configPath === undefined && existsSync(getLegacyConfigPath())
+				? getLegacyConfigPath()
+				: resolvedPath;
+		if (!existsSync(pathToRead)) return { ...DEFAULT_CONFIG };
+		const parsed = JSON.parse(readFileSync(pathToRead, "utf8"));
 		return normalizeConfig(parsed);
 	} catch {
 		return { ...DEFAULT_CONFIG };

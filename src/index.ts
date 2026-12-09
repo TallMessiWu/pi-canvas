@@ -22,9 +22,9 @@ import {
 	setActiveTui,
 } from "./patch.ts";
 
-const WIDGET_ID = "pi-markdown-render-tui-ref";
+const WIDGET_ID = "pi-canvas-tui-ref";
 
-export default function piMarkdownRender(pi: ExtensionAPI): void {
+export default function piCanvas(pi: ExtensionAPI): void {
 	let config: MarkdownRenderConfig = loadConfig();
 
 	const uninstall = installMarkdownPatch({
@@ -75,12 +75,12 @@ export default function piMarkdownRender(pi: ExtensionAPI): void {
 		uninstall();
 	});
 
-	pi.registerCommand("md-render", {
-		description: "Configure rich inline Markdown rendering (Mermaid, math, callouts, ```markdown previews)",
+	pi.registerCommand("canvas", {
+		description: "Configure pi-canvas rich TUI rendering (diffs, Mermaid, math, images, callouts, markdown cards)",
 		getArgumentCompletions: (prefix) => {
 			const items = [
 				{ value: "status", label: "status", description: "Show current settings" },
-				{ value: "on", label: "on", description: "Enable rich Markdown rendering" },
+				{ value: "on", label: "on", description: "Enable rich pi-canvas rendering" },
 				{ value: "off", label: "off", description: "Use Pi's native Markdown renderer" },
 				{ value: "depth 0", label: "depth 0", description: "Do not preview ```markdown blocks" },
 				{
@@ -102,9 +102,9 @@ export default function piMarkdownRender(pi: ExtensionAPI): void {
 				{
 					value: "diff on",
 					label: "diff on",
-					description: "Theme-colored +/- backgrounds, line numbers, and word diff highlights",
+					description: "Theme-colored +/- backgrounds, line numbers, syntax highlight, and word diff",
 				},
-				{ value: "diff off", label: "diff off", description: "Render ```diff blocks as plain code" },
+				{ value: "diff off", label: "diff off", description: "Render diff blocks as plain code" },
 				{ value: "mermaid on", label: "mermaid on", description: "Render Mermaid diagrams and dialects" },
 				{ value: "mermaid off", label: "mermaid off", description: "Disable Mermaid card rendering" },
 				{ value: "math on", label: "math on", description: "Enhanced LaTeX inline/display/fenced math" },
@@ -157,12 +157,12 @@ export default function piMarkdownRender(pi: ExtensionAPI): void {
 					);
 				}
 				bumpRenderVersion();
-				ctx.ui.notify(message ?? `md-render: ${formatConfigSummary(config)}`, "info");
+				ctx.ui.notify(message ?? `pi-canvas: ${formatConfigSummary(config)}`, "info");
 			};
 
 			switch (cmd) {
 				case "status":
-					ctx.ui.notify(`md-render: ${formatConfigSummary(config)}`, "info");
+					ctx.ui.notify(`pi-canvas: ${formatConfigSummary(config)}`, "info");
 					return;
 				case "on":
 					apply({ enabled: true });
@@ -171,12 +171,12 @@ export default function piMarkdownRender(pi: ExtensionAPI): void {
 					apply({ enabled: false });
 					return;
 				case "reset":
-					apply({ ...DEFAULT_CONFIG }, `md-render reset: ${formatConfigSummary(DEFAULT_CONFIG)}`);
+					apply({ ...DEFAULT_CONFIG }, `pi-canvas reset: ${formatConfigSummary(DEFAULT_CONFIG)}`);
 					return;
 				case "depth": {
 					const parsed = Number.parseInt(arg ?? "", 10);
 					if (Number.isNaN(parsed) || parsed < 0 || parsed > 5) {
-						ctx.ui.notify("Usage: /md-render depth <0..5>", "warning");
+						ctx.ui.notify("Usage: /canvas depth <0..5>", "warning");
 						return;
 					}
 					apply({ maxMarkdownDepth: parsed });
@@ -200,7 +200,7 @@ export default function piMarkdownRender(pi: ExtensionAPI): void {
 						apply({ images: "auto" });
 						return;
 					}
-					ctx.ui.notify("Usage: /md-render images [auto|always|off]", "warning");
+					ctx.ui.notify("Usage: /canvas images [auto|always|off]", "warning");
 					return;
 				}
 				case "prose":
@@ -229,7 +229,7 @@ export default function piMarkdownRender(pi: ExtensionAPI): void {
 					else if (arg === "off" || arg === "false" || arg === "0") nextVal = false;
 					else if (!arg) nextVal = !config[key];
 					else {
-						ctx.ui.notify(`Usage: /md-render ${cmd} [on|off]`, "warning");
+						ctx.ui.notify(`Usage: /canvas ${cmd} [on|off]`, "warning");
 						return;
 					}
 					apply({ [key]: nextVal });
@@ -237,7 +237,7 @@ export default function piMarkdownRender(pi: ExtensionAPI): void {
 				}
 				default:
 					ctx.ui.notify(
-						"Usage: /md-render [status|on|off|depth <0..5>|prose|pills|boxes|diff|mermaid|math|callouts|images <auto|always|off>|repair|reset]",
+						"Usage: /canvas [status|on|off|depth <0..5>|prose|pills|boxes|diff|mermaid|math|callouts|images <auto|always|off>|repair|reset]",
 						"warning",
 					);
 			}
@@ -251,7 +251,11 @@ export { installMarkdownPatch } from "./patch.ts";
 export { renderCodeBox, renderImageCard, renderMarkdownPreviewCard, renderRichPreviewCard, stripMarkers } from "./box.ts";
 export {
 	computeIntraLineDiff,
+	detectImplicitDiff,
 	detectLanguageFromPath,
+	extractDiffSubLang,
+	inferLanguageFromCode,
+	inferLanguageFromMarkdownContext,
 	isDiffLang,
 	parseDiff,
 	renderDiffBox,

@@ -4,7 +4,7 @@ import {
 	type Component,
 } from "@earendil-works/pi-tui";
 
-const SCROLL_SLOT_KEY = Symbol.for("pi.markdown-render.scroll-anchor.slot.v1");
+const SCROLL_SLOT_KEY = Symbol.for("pi.canvas.scroll-anchor.slot.v1");
 
 interface ScrollViewInternals {
 	child?: Component;
