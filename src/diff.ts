@@ -76,6 +76,7 @@ export interface ParsedDiff {
 	lines: ParsedDiffLine[];
 	files: ParsedDiffFile[];
 	hasLineNumbers: boolean;
+	lineNumberMode: "none" | "single" | "dual";
 	maxOldLine: number;
 	maxNewLine: number;
 	addedCount: number;
@@ -575,9 +576,566 @@ function isFileMetaLine(line: string): boolean {
 	return false;
 }
 
+const ELLIPSIS_LINE_RE = /^\s*(?:\.{3}|…)\s*$/;
+const NUM_SIGN_RE = /^(\s*(?:([RL])\s+)?(\d+)(?: |\s*[│|]\s*))([+-])(.*)$/;
+const PLACEHOLDER_SIGN_RE = /^(\s*(?:[RL]\s+)?-\s+(?:[│|]\s*)?)([+-])(.*)$/;
+const NUM_CTX_RE = /^(\s*(?:([RL])\s+)?(\d+))(?:( |\s*[│|]\s*)(.*))?$/;
+const ALIGNED_PREFIX_RE = /^\s*(?:([RL])\s+)?(?:(\d+)|-)?\s*(?:[│|]\s*)?$/;
+
+const DUAL_BLANK_SIGN_RE = /^\s+(?:[│|]\s*)?([+-])(.*)$/;
+
+const SIGN_NUM_CHANGE_RE = /^([+-])(\s*)(\d+)(?: (.*)|)$/;
+const SIGN_NUM_CTX_RE = /^ (\s*)(\d+)(?: (.*)|)$/;
+
+function stripUniformSeparatorSpace(lines: ParsedDiffLine[]): void {
+	let hasNonEmpty = false;
+	let hasSingleSpaceCode = false;
+	for (const line of lines) {
+		if (line.kind !== "add" && line.kind !== "remove" && line.kind !== "context") continue;
+		if (line.content.length === 0) continue;
+		hasNonEmpty = true;
+		if (!line.content.startsWith(" ")) return;
+		if (line.content.length >= 2 && line.content[1] !== " ") {
+			hasSingleSpaceCode = true;
+		}
+	}
+	if (!hasNonEmpty || !hasSingleSpaceCode) return;
+	for (const line of lines) {
+		if (
+			(line.kind === "add" || line.kind === "remove" || line.kind === "context") &&
+			line.content.startsWith(" ")
+		) {
+			line.content = line.content.slice(1);
+		}
+	}
+}
+
+function tryParseSingleNumberedBody(
+	bodyRawLines: readonly string[],
+	fileIndex: number,
+): {
+	lines: ParsedDiffLine[];
+	maxOldLine: number;
+	maxNewLine: number;
+	addedCount: number;
+	removedCount: number;
+} | undefined {
+	// Pass 1: find dominant sign column from explicit numbered or placeholder-numbered `+`/`-` lines.
+	const signCols = new Map<number, number>();
+	let maxSignCol = -1;
+	for (const raw of bodyRawLines) {
+		const m = NUM_SIGN_RE.exec(raw) ?? PLACEHOLDER_SIGN_RE.exec(raw);
+		if (!m) continue;
+		const col = m[1]!.length;
+		signCols.set(col, (signCols.get(col) ?? 0) + 1);
+		if (col > maxSignCol) maxSignCol = col;
+	}
+
+	let dominantSignCol = maxSignCol;
+	if (signCols.size > 0) {
+		let bestCount = -1;
+		for (const [col, count] of signCols) {
+			if (count > bestCount || (count === bestCount && col > dominantSignCol)) {
+				bestCount = count;
+				dominantSignCol = col;
+			}
+		}
+	} else {
+		// No numbered/placeholder sign matched directly; infer signCol from numbered context lines
+		// in case all `+`/`-` lines have blank line numbers (e.g. `      - old_code`).
+		for (const raw of bodyRawLines) {
+			const cm = NUM_CTX_RE.exec(raw);
+			if (cm && cm[4] !== undefined) {
+				const col = cm[1]!.length + cm[4].length;
+				if (col > dominantSignCol) dominantSignCol = col;
+			}
+		}
+	}
+
+	if (dominantSignCol < 1) return undefined;
+
+	const parsed: ParsedDiffLine[] = [];
+	let explicitSignLines = 0;
+	let numberedLines = 0;
+	let maxOldLine = 0;
+	let maxNewLine = 0;
+	let addedCount = 0;
+	let removedCount = 0;
+
+	for (const raw of bodyRawLines) {
+		if (raw.trim().length === 0) {
+			parsed.push({ kind: "context", raw, content: "", fileIndex });
+			continue;
+		}
+		if (ELLIPSIS_LINE_RE.test(raw)) {
+			const trimmed = raw.trim();
+			parsed.push({
+				kind: "hunk",
+				raw,
+				content: trimmed,
+				hunkRange: trimmed,
+				hunkContext: "",
+				fileIndex,
+			});
+			continue;
+		}
+
+		// 1. Direct numbered `+`/`-` line (`320 + code`, `R 123 + code`, `320 │ + code`).
+		const numSign = NUM_SIGN_RE.exec(raw);
+		if (numSign) {
+			const num = Number.parseInt(numSign[3]!, 10);
+			const sign = numSign[4]!;
+			const content = replaceTabs(numSign[5]!);
+			explicitSignLines++;
+			numberedLines++;
+			if (sign === "+") {
+				addedCount++;
+				if (num > maxNewLine) maxNewLine = num;
+				parsed.push({ kind: "add", raw, content, newLine: num, fileIndex });
+			} else {
+				removedCount++;
+				if (num > maxOldLine) maxOldLine = num;
+				parsed.push({ kind: "remove", raw, content, oldLine: num, fileIndex });
+			}
+			continue;
+		}
+
+		// 2. Column-aligned `+`/`-` line (handles left-aligned `99  + foo`, placeholder `   -  - old`,
+		//    or blank-number `      - old` aligned to the block's sign column).
+		if (
+			raw.length > dominantSignCol &&
+			(raw[dominantSignCol] === "+" || raw[dominantSignCol] === "-")
+		) {
+			const prefix = raw.slice(0, dominantSignCol);
+			const aligned = ALIGNED_PREFIX_RE.exec(prefix);
+			if (aligned) {
+				const num = aligned[2] !== undefined ? Number.parseInt(aligned[2], 10) : undefined;
+				const sign = raw[dominantSignCol]!;
+				const content = replaceTabs(raw.slice(dominantSignCol + 1));
+				explicitSignLines++;
+				if (num !== undefined) numberedLines++;
+				if (sign === "+") {
+					addedCount++;
+					if (num !== undefined && num > maxNewLine) maxNewLine = num;
+					parsed.push({ kind: "add", raw, content, newLine: num, fileIndex });
+				} else {
+					removedCount++;
+					if (num !== undefined && num > maxOldLine) maxOldLine = num;
+					parsed.push({ kind: "remove", raw, content, oldLine: num, fileIndex });
+				}
+				continue;
+			}
+		}
+
+		// 3. Placeholder `-` before `+`/`-` even if its column differs slightly from dominantSignCol.
+		const placeholderSign = PLACEHOLDER_SIGN_RE.exec(raw);
+		if (placeholderSign) {
+			const sign = placeholderSign[2]!;
+			const content = replaceTabs(placeholderSign[3]!);
+			explicitSignLines++;
+			if (sign === "+") {
+				addedCount++;
+				parsed.push({ kind: "add", raw, content, fileIndex });
+			} else {
+				removedCount++;
+				parsed.push({ kind: "remove", raw, content, fileIndex });
+			}
+			continue;
+		}
+
+		// 4. Numbered context line (`319   if ...`, `R 122   expert = ...`, `319 │   if ...`, or bare `319`).
+		const ctxMatch = NUM_CTX_RE.exec(raw);
+		if (ctxMatch) {
+			const num = Number.parseInt(ctxMatch[3]!, 10);
+			numberedLines++;
+			if (num > maxOldLine) maxOldLine = num;
+			if (num > maxNewLine) maxNewLine = num;
+
+			const prefixLen = ctxMatch[1]!.length + (ctxMatch[4]?.length ?? 0);
+			let contentRaw: string;
+			if (ctxMatch[4] === undefined) {
+				contentRaw = "";
+			} else if (raw.length > dominantSignCol && prefixLen <= dominantSignCol) {
+				// Slice right after the blank sign column to preserve exact relative indentation.
+				const atSign = raw.slice(dominantSignCol);
+				contentRaw = atSign.startsWith(" ") ? atSign.slice(1) : atSign;
+			} else {
+				const rest = ctxMatch[5] ?? "";
+				contentRaw = rest.startsWith(" ") ? rest.slice(1) : rest;
+			}
+
+			parsed.push({
+				kind: "context",
+				raw,
+				content: replaceTabs(contentRaw),
+				oldLine: num,
+				newLine: num,
+				fileIndex,
+			});
+			continue;
+		}
+
+		// Unrecognized line: not a clean single-column numbered diff.
+		return undefined;
+	}
+
+	if (explicitSignLines < 1 || numberedLines < 1) return undefined;
+
+	stripUniformSeparatorSpace(parsed);
+	return { lines: parsed, maxOldLine, maxNewLine, addedCount, removedCount };
+}
+
+function tryParseDualNumberedBody(
+	bodyRawLines: readonly string[],
+	fileIndex: number,
+): {
+	lines: ParsedDiffLine[];
+	maxOldLine: number;
+	maxNewLine: number;
+	addedCount: number;
+	removedCount: number;
+} | undefined {
+	const parsed: ParsedDiffLine[] = [];
+	let dualCtxCount = 0;
+	let changeCount = 0;
+	let pipeCount = 0;
+	let dualGapSignal = false;
+	let maxOldLine = 0;
+	let maxNewLine = 0;
+	let addedCount = 0;
+	let removedCount = 0;
+
+	for (const raw of bodyRawLines) {
+		if (raw.trim().length === 0) {
+			parsed.push({ kind: "context", raw, content: "", fileIndex });
+			continue;
+		}
+		if (ELLIPSIS_LINE_RE.test(raw)) {
+			const trimmed = raw.trim();
+			parsed.push({
+				kind: "hunk",
+				raw,
+				content: trimmed,
+				hunkRange: trimmed,
+				hunkContext: "",
+				fileIndex,
+			});
+			continue;
+		}
+
+		const ctx = /^(\s*)(\d+)(\s+)(\d+)( |\s*[│|]\s*)(.*)$/.exec(raw);
+		if (ctx) {
+			const oldNum = Number.parseInt(ctx[2]!, 10);
+			const newNum = Number.parseInt(ctx[4]!, 10);
+			const sep = ctx[5]!;
+			const hasPipe = sep.includes("│") || sep.includes("|");
+			if (!hasPipe && ctx[3]!.length > 4) return undefined;
+			if (hasPipe) pipeCount++;
+			dualCtxCount++;
+			if (oldNum > maxOldLine) maxOldLine = oldNum;
+			if (newNum > maxNewLine) maxNewLine = newNum;
+			let rest = ctx[6]!;
+			// Dual context lines often have a blank sign column (`  code` after `│ `).
+			if (rest.startsWith(" ")) rest = rest.slice(1);
+			parsed.push({
+				kind: "context",
+				raw,
+				content: replaceTabs(rest),
+				oldLine: oldNum,
+				newLine: newNum,
+				fileIndex,
+			});
+			continue;
+		}
+
+		const sig = /^(\s*)(\d+)(\s+(?:[│|]\s*)?)([+-])(.*)$/.exec(raw);
+		if (sig) {
+			const num = Number.parseInt(sig[2]!, 10);
+			const sep = sig[3]!;
+			const sign = sig[4]!;
+			const content = replaceTabs(sig[5]!);
+			const hasPipe = sep.includes("│") || sep.includes("|");
+			if (hasPipe) pipeCount++;
+			if (hasPipe || sep.length >= 2 || sig[1]!.length >= 3) dualGapSignal = true;
+			changeCount++;
+			if (sign === "+") {
+				addedCount++;
+				if (num > maxNewLine) maxNewLine = num;
+				parsed.push({ kind: "add", raw, content, newLine: num, fileIndex });
+			} else {
+				removedCount++;
+				if (num > maxOldLine) maxOldLine = num;
+				parsed.push({ kind: "remove", raw, content, oldLine: num, fileIndex });
+			}
+			continue;
+		}
+
+		const blankSig = DUAL_BLANK_SIGN_RE.exec(raw);
+		if (blankSig) {
+			const sign = blankSig[1]!;
+			const content = replaceTabs(blankSig[2]!);
+			dualGapSignal = true;
+			changeCount++;
+			if (sign === "+") {
+				addedCount++;
+				parsed.push({ kind: "add", raw, content, fileIndex });
+			} else {
+				removedCount++;
+				parsed.push({ kind: "remove", raw, content, fileIndex });
+			}
+			continue;
+		}
+
+		return undefined;
+	}
+
+	if (dualCtxCount < 1 || changeCount < 1) return undefined;
+	if (pipeCount === 0 && !dualGapSignal) return undefined;
+
+	stripUniformSeparatorSpace(parsed);
+	return { lines: parsed, maxOldLine, maxNewLine, addedCount, removedCount };
+}
+
+function tryParseSignBeforeNumberBody(
+	bodyRawLines: readonly string[],
+	fileIndex: number,
+): {
+	lines: ParsedDiffLine[];
+	maxOldLine: number;
+	maxNewLine: number;
+	addedCount: number;
+	removedCount: number;
+} | undefined {
+	const parsed: ParsedDiffLine[] = [];
+	let changeCount = 0;
+	let numberedCount = 0;
+	let maxOldLine = 0;
+	let maxNewLine = 0;
+	let addedCount = 0;
+	let removedCount = 0;
+	let prevOld = 0;
+	let prevNew = 0;
+	let numEndCol: number | undefined;
+
+	for (const raw of bodyRawLines) {
+		if (raw.trim().length === 0) {
+			parsed.push({ kind: "context", raw, content: "", fileIndex });
+			continue;
+		}
+		if (ELLIPSIS_LINE_RE.test(raw)) {
+			const trimmed = raw.trim();
+			parsed.push({
+				kind: "hunk",
+				raw,
+				content: trimmed,
+				hunkRange: trimmed,
+				hunkContext: "",
+				fileIndex,
+			});
+			continue;
+		}
+
+		const chg = SIGN_NUM_CHANGE_RE.exec(raw);
+		if (chg) {
+			const sign = chg[1]!;
+			const padWs = chg[2]!;
+			const digits = chg[3]!;
+			const num = Number.parseInt(digits, 10);
+			if (num <= 0) return undefined;
+			const endCol = 1 + padWs.length + digits.length;
+			if (padWs.length > 0) {
+				// Spaced sign-before-number (`-  9 foo` / `- 10 bar`) must keep a consistent number end column.
+				if (numEndCol !== undefined && endCol !== numEndCol) return undefined;
+			}
+			numEndCol = numEndCol ?? endCol;
+
+			const content = replaceTabs(chg[4] ?? "");
+			changeCount++;
+			numberedCount++;
+			if (sign === "+") {
+				if (num < prevNew) return undefined;
+				prevNew = num;
+				addedCount++;
+				if (num > maxNewLine) maxNewLine = num;
+				parsed.push({ kind: "add", raw, content, newLine: num, fileIndex });
+			} else {
+				if (num < prevOld) return undefined;
+				prevOld = num;
+				removedCount++;
+				if (num > maxOldLine) maxOldLine = num;
+				parsed.push({ kind: "remove", raw, content, oldLine: num, fileIndex });
+			}
+			continue;
+		}
+
+		const ctx = SIGN_NUM_CTX_RE.exec(raw);
+		if (ctx) {
+			const padWs = ctx[1]!;
+			const digits = ctx[2]!;
+			const num = Number.parseInt(digits, 10);
+			if (num <= 0) return undefined;
+			const endCol = 1 + padWs.length + digits.length;
+			if (padWs.length > 0 && numEndCol !== undefined && endCol !== numEndCol) return undefined;
+			numEndCol = numEndCol ?? endCol;
+
+			if (num < prevOld && num < prevNew) return undefined;
+			prevOld = Math.max(prevOld, num);
+			prevNew = Math.max(prevNew, num);
+			numberedCount++;
+			if (num > maxOldLine) maxOldLine = num;
+			if (num > maxNewLine) maxNewLine = num;
+			parsed.push({
+				kind: "context",
+				raw,
+				content: replaceTabs(ctx[3] ?? ""),
+				oldLine: num,
+				newLine: num,
+				fileIndex,
+			});
+			continue;
+		}
+
+		return undefined;
+	}
+
+	if (changeCount < 1 || numberedCount < 2) return undefined;
+	return { lines: parsed, maxOldLine, maxNewLine, addedCount, removedCount };
+}
+
+function tryParseNumberedDiff(
+	rawLines: readonly string[],
+	defaultLang?: string,
+): ParsedDiff | undefined {
+	// Standard unified diffs with `@@ ... @@` hunks are handled by the main parser.
+	for (const raw of rawLines) {
+		if (HUNK_RE.test(raw) || COMBINED_HUNK_RE.test(raw)) return undefined;
+	}
+
+	// Peel optional leading file header lines (`diff --git`, `--- `, `+++ `, `index ...`).
+	const files: ParsedDiffFile[] = [];
+	const headerLines: ParsedDiffLine[] = [];
+	let bodyStart = 0;
+
+	const ensureHeaderFile = (path?: string): number => {
+		if (files.length === 0) {
+			files.push({ path, lang: detectLanguageFromPath(path) ?? defaultLang });
+			return 0;
+		}
+		if (path) {
+			files[0]!.path = path;
+			files[0]!.lang = detectLanguageFromPath(path) ?? files[0]!.lang ?? defaultLang;
+		}
+		return 0;
+	};
+
+	while (bodyStart < rawLines.length) {
+		const raw = rawLines[bodyStart]!;
+		const next = bodyStart + 1 < rawLines.length ? rawLines[bodyStart + 1]! : undefined;
+		if (raw.startsWith("diff --git ")) {
+			const gitMatch =
+				/^diff --git\s+(?:"?a\/([^"\s]+)"?|a\/(.+?))\s+(?:"?b\/([^"\s]+)"?|b\/(.+))$/.exec(raw);
+			const path = cleanDiffPath(
+				gitMatch?.[3] ?? gitMatch?.[4] ?? gitMatch?.[1] ?? gitMatch?.[2] ?? "",
+			);
+			const fi = ensureHeaderFile(path);
+			headerLines.push({ kind: "file-header", raw, content: raw, fileIndex: fi });
+			bodyStart++;
+			continue;
+		}
+		if (
+			raw.startsWith("--- ") &&
+			((next !== undefined && next.startsWith("+++ ")) || /^--- (?:a\/|\/dev\/null)/.test(raw))
+		) {
+			const path = cleanDiffPath(raw.slice(4));
+			const fi = ensureHeaderFile(path);
+			headerLines.push({
+				kind: "file-header",
+				raw,
+				content: raw.slice(4),
+				fileIndex: fi,
+				headerMarker: "---",
+			});
+			bodyStart++;
+			continue;
+		}
+		if (raw.startsWith("+++ ") && headerLines.length > 0) {
+			const path = cleanDiffPath(raw.slice(4));
+			const fi = ensureHeaderFile(path);
+			headerLines.push({
+				kind: "file-header",
+				raw,
+				content: raw.slice(4),
+				fileIndex: fi,
+				headerMarker: "+++",
+			});
+			bodyStart++;
+			continue;
+		}
+		if (isFileMetaLine(raw)) {
+			const fi = ensureHeaderFile();
+			headerLines.push({ kind: "file-header", raw, content: raw, fileIndex: fi });
+			bodyStart++;
+			continue;
+		}
+		break;
+	}
+
+	const bodyRawLines = rawLines.slice(bodyStart);
+	if (bodyRawLines.length === 0) return undefined;
+
+	const fileIndex = ensureHeaderFile();
+
+	const dual = tryParseDualNumberedBody(bodyRawLines, fileIndex);
+	if (dual) {
+		return {
+			lines: [...headerLines, ...dual.lines],
+			files,
+			hasLineNumbers: true,
+			lineNumberMode: "dual",
+			maxOldLine: dual.maxOldLine,
+			maxNewLine: dual.maxNewLine,
+			addedCount: dual.addedCount,
+			removedCount: dual.removedCount,
+		};
+	}
+
+	const single = tryParseSingleNumberedBody(bodyRawLines, fileIndex);
+	if (single) {
+		return {
+			lines: [...headerLines, ...single.lines],
+			files,
+			hasLineNumbers: true,
+			lineNumberMode: "single",
+			maxOldLine: single.maxOldLine,
+			maxNewLine: single.maxNewLine,
+			addedCount: single.addedCount,
+			removedCount: single.removedCount,
+		};
+	}
+
+	const signBeforeNum = tryParseSignBeforeNumberBody(bodyRawLines, fileIndex);
+	if (signBeforeNum) {
+		return {
+			lines: [...headerLines, ...signBeforeNum.lines],
+			files,
+			hasLineNumbers: true,
+			lineNumberMode: "single",
+			maxOldLine: signBeforeNum.maxOldLine,
+			maxNewLine: signBeforeNum.maxNewLine,
+			addedCount: signBeforeNum.addedCount,
+			removedCount: signBeforeNum.removedCount,
+		};
+	}
+
+	return undefined;
+}
+
 export function parseDiff(code: string, langHint?: string): ParsedDiff {
 	const rawLines = code.replace(/\r\n/g, "\n").split("\n");
 	const defaultLang = langHint ? detectLanguageFromPath(`file.${langHint}`) ?? langHint : undefined;
+
+	const numbered = tryParseNumberedDiff(rawLines, defaultLang);
+	if (numbered) return numbered;
 
 	const files: ParsedDiffFile[] = [];
 	const lines: ParsedDiffLine[] = [];
@@ -825,6 +1383,7 @@ export function parseDiff(code: string, langHint?: string): ParsedDiff {
 		lines,
 		files,
 		hasLineNumbers,
+		lineNumberMode: hasLineNumbers ? "dual" : "none",
 		maxOldLine,
 		maxNewLine,
 		addedCount,
@@ -1202,9 +1761,18 @@ function buildDiffFrameLines(
 	theme: MarkdownTheme,
 	palette: DiffPalette,
 ): FrameLine[] {
-	const oldNumW = parsed.hasLineNumbers ? Math.max(2, String(parsed.maxOldLine).length) : 0;
-	const newNumW = parsed.hasLineNumbers ? Math.max(2, String(parsed.maxNewLine).length) : 0;
-	const fullGutterW = parsed.hasLineNumbers ? oldNumW + 1 + newNumW + 3 + 2 : 2; // `10 10 │ + ` vs `+ `
+	const isSingleNum = parsed.lineNumberMode === "single";
+	const isDualNum = parsed.lineNumberMode === "dual";
+	const singleNumW = isSingleNum
+		? Math.max(2, String(Math.max(parsed.maxOldLine, parsed.maxNewLine)).length)
+		: 0;
+	const oldNumW = isDualNum ? Math.max(2, String(parsed.maxOldLine).length) : 0;
+	const newNumW = isDualNum ? Math.max(2, String(parsed.maxNewLine).length) : 0;
+	const fullGutterW = isSingleNum
+		? singleNumW + 3 + 2 // `320 │ + `
+		: isDualNum
+			? oldNumW + 1 + newNumW + 3 + 2 // `10 10 │ + `
+			: 2;
 	const showLineNumbers = parsed.hasLineNumbers && innerWidth - fullGutterW >= 14;
 	const signGutterW = innerWidth >= 8 ? 2 : 1;
 	const gutterWidth = showLineNumbers ? fullGutterW : signGutterW;
@@ -1234,6 +1802,22 @@ function buildDiffFrameLines(
 			return keepBackgroundAcrossResets(signPart, rowBg);
 		}
 
+		const sep = palette.dimFg("│");
+		if (isSingleNum) {
+			const numVal = kind === "add" ? newLine : kind === "remove" ? oldLine : (newLine ?? oldLine);
+			const numStr =
+				!continuation && numVal !== undefined
+					? String(numVal).padStart(singleNumW, " ")
+					: " ".repeat(singleNumW);
+			const styledNum =
+				!continuation && kind === "add"
+					? palette.addFg(numStr)
+					: !continuation && kind === "remove"
+						? palette.removeFg(numStr)
+						: palette.dimFg(numStr);
+			return keepBackgroundAcrossResets(`${styledNum} ${sep} ${signPart}`, rowBg);
+		}
+
 		const oldStr =
 			!continuation && oldLine !== undefined
 				? String(oldLine).padStart(oldNumW, " ")
@@ -1247,7 +1831,6 @@ function buildDiffFrameLines(
 			kind === "remove" && !continuation ? palette.removeFg(oldStr) : palette.dimFg(oldStr);
 		const styledNew =
 			kind === "add" && !continuation ? palette.addFg(newStr) : palette.dimFg(newStr);
-		const sep = palette.dimFg("│");
 		return keepBackgroundAcrossResets(`${styledOld} ${styledNew} ${sep} ${signPart}`, rowBg);
 	};
 

@@ -190,9 +190,22 @@ export interface PatchRuntime {
 	feedbackMs?: number;
 }
 
+const VERSION_KEY = Symbol.for("pi.markdown-render.version.v1");
+
 let activeTui: TUI | undefined;
 let activeCtx: ExtensionContext | undefined;
-let configVersion = 0;
+
+function getRenderVersion(): number {
+	const g = globalThis as Record<symbol, number | undefined>;
+	return g[VERSION_KEY] ?? 0;
+}
+
+function nextRenderVersion(): number {
+	const g = globalThis as Record<symbol, number | undefined>;
+	const next = (g[VERSION_KEY] ?? 0) + 1;
+	g[VERSION_KEY] = next;
+	return next;
+}
 
 export function setActiveTui(tui: TUI | undefined): void {
 	activeTui = tui;
@@ -203,7 +216,7 @@ export function setActiveContext(ctx: ExtensionContext | undefined): void {
 }
 
 export function bumpRenderVersion(): void {
-	configVersion++;
+	nextRenderVersion();
 	activeTui?.invalidate?.();
 	activeTui?.requestRender?.();
 }
@@ -295,7 +308,7 @@ function getRootState(md: MarkdownInternals): RootState {
 			copiedTimer: undefined,
 			pressed: undefined,
 			full: undefined,
-			version: configVersion,
+			version: getRenderVersion(),
 		};
 	}
 	return md[STATE_KEY];
@@ -547,8 +560,9 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 			const state = getRootState(this);
 			const full = isFullscreen();
 
-			if (state.version !== configVersion || (state.full !== undefined && state.full !== full)) {
-				state.version = configVersion;
+			const curVersion = getRenderVersion();
+			if (state.version !== curVersion || (state.full !== undefined && state.full !== full)) {
+				state.version = curVersion;
 				state.full = full;
 				state.out = undefined;
 				this.invalidate();
@@ -1280,6 +1294,7 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 	};
 
 	slot.handlers = handlers;
+	nextRenderVersion();
 	const uninstallScrollAnchor = installScrollResizeAnchor(() => runtime.getConfig().enabled);
 
 	return () => {

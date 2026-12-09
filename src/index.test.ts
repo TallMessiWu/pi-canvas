@@ -1756,3 +1756,161 @@ test("diffs feature toggle disables rich diff rendering cleanly and persists in 
 	}
 });
 
+test("pre-numbered PR anchored diffs, side-annotated R/- diffs, dual-column, and sign-before-number diffs render with theme backgrounds", () => {
+	const darkTheme = createMockPiTheme("dark");
+	const mdTheme = createTestTheme();
+
+	// 1. PR review anchored diff (` 319  code`, ` 320 + code`) inside a Markdown bullet list item.
+	const prMarkdown = [
+		"- Anchored Diff:",
+		"  ```diff",
+		"   319          if runner_input.mega_moe is not None:",
+		"   320 +            if self._fused_int8_swiglu_limit is not None:",
+		"   321 +                raise RuntimeError(",
+		'   322 +                    "incompatible with MegaMoE"',
+		"   323 +                )",
+		"  ```",
+	].join("\n");
+
+	const uninstall = installMarkdownPatch({
+		getConfig: () => ({ ...DEFAULT_CONFIG }),
+		getPillBgAnsi: () => "",
+		getPiTheme: () => darkTheme,
+	});
+	try {
+		const md = new Markdown(prMarkdown, 0, 0, mdTheme);
+		const lines = md.render(90);
+		const plainLines = plain(lines);
+
+		// Title bar shows +4 stats; single-column gutter shows `319 │` and `320 │ +`.
+		const headerLine = plainLines.find((l) => l.includes("╭─ diff"))!;
+		assert.ok(headerLine, "expected diff card header inside list item");
+		assert.ok(headerLine.includes("+4"), `expected +4 in header: ${headerLine}`);
+
+		const ctxIdx = plainLines.findIndex((l) => l.includes("if runner_input.mega_moe"));
+		const addIdx = plainLines.findIndex((l) => l.includes("if self._fused_int8_swiglu_limit"));
+		assert.ok(ctxIdx >= 0 && addIdx >= 0);
+		assert.ok(plainLines[ctxIdx]!.includes("319 │"), `expected single-column 319 │: ${plainLines[ctxIdx]}`);
+		assert.ok(plainLines[addIdx]!.includes("320 │ +"), `expected single-column 320 │ +: ${plainLines[addIdx]}`);
+		// Context line stays on clean canvas; added line gets full-row toolSuccessBg.
+		assert.ok(!lines[ctxIdx]!.includes("\x1b[48;2;15;42;36m"));
+		assert.ok(lines[addIdx]!.includes("\x1b[48;2;15;42;36m"));
+		// Relative indentation preserved: 320's `if` is indented 4 spaces deeper than 319's `if`.
+		const ctxIfCol = plainLines[ctxIdx]!.indexOf("if runner_input");
+		const addIfCol = plainLines[addIdx]!.indexOf("if self._fused");
+		assert.equal(addIfCol - ctxIfCol, 4);
+		for (const line of lines) {
+			assert.ok(visibleWidth(line) <= 90, `line exceeded 90 cols: ${stripTerminalSequences(line)}`);
+		}
+	} finally {
+		uninstall();
+	}
+
+	// 2. Side-annotated `R`/`L` + placeholder `-` diff (`R 122`, `   -  -`, `R 123 +`, `R 124`).
+	const sideDiff = [
+		"R 122          expert = format_expert(a)",
+		"   -  -            expert.old_call(1)",
+		"R 123 +            expert.new_call(2)",
+		"R 124          )",
+	].join("\n");
+	const parsedSide = parseDiff(sideDiff);
+	assert.equal(parsedSide.lineNumberMode, "single");
+	assert.equal(parsedSide.addedCount, 1);
+	assert.equal(parsedSide.removedCount, 1);
+	assert.equal(parsedSide.lines[0]!.kind, "context");
+	assert.equal(parsedSide.lines[1]!.kind, "remove");
+	assert.equal(parsedSide.lines[1]!.oldLine, undefined);
+	assert.equal(parsedSide.lines[2]!.kind, "add");
+	assert.equal(parsedSide.lines[2]!.newLine, 123);
+
+	const sideBox = renderDiffBox({
+		code: sideDiff,
+		lang: "diff",
+		width: 80,
+		theme: mdTheme,
+		piTheme: darkTheme,
+	})!;
+	const sidePlain = plain(sideBox);
+	assert.ok(sidePlain[0]!.includes("+1 -1"));
+	const remRow = sideBox.find((l) => stripTerminalSequences(l).includes("old_call"))!;
+	const addRow = sideBox.find((l) => stripTerminalSequences(l).includes("new_call"))!;
+	const ctxRow = sideBox.find((l) => stripTerminalSequences(l).includes("format_expert"))!;
+	assert.ok(remRow.includes("\x1b[48;2;38;20;24m"), "removed row should have toolErrorBg");
+	assert.ok(remRow.includes("\x1b[48;2;92;43;43m"), "removed row should have intra-line emphasis bg");
+	assert.ok(addRow.includes("\x1b[48;2;15;42;36m"), "added row should have toolSuccessBg");
+	assert.ok(addRow.includes("\x1b[48;2;25;76;46m"), "added row should have intra-line emphasis bg");
+	assert.ok(!ctxRow.includes("\x1b[48;2;38;20;24m") && !ctxRow.includes("\x1b[48;2;15;42;36m"));
+
+	// 3. Delete-only placeholder diff (`R 122`, `   -  -`, `R 123`).
+	const delOnly = parseDiff("R 122   keep()\n   -  - drop()\nR 123   end()");
+	assert.equal(delOnly.lineNumberMode, "single");
+	assert.equal(delOnly.removedCount, 1);
+	assert.equal(delOnly.lines[1]!.kind, "remove");
+
+	// 4. Pipe-separated numbered diff (`319 │   code`, `320 │ + code`).
+	const pipeParsed = parseDiff("319 │   alpha()\n320 │ - beta()\n320 │ + gamma()");
+	assert.equal(pipeParsed.lineNumberMode, "single");
+	assert.equal(pipeParsed.addedCount, 1);
+	assert.equal(pipeParsed.removedCount, 1);
+	assert.equal(pipeParsed.lines[0]!.content, "alpha()");
+	assert.equal(pipeParsed.lines[1]!.content, "beta()");
+	assert.equal(pipeParsed.lines[2]!.content, "gamma()");
+
+	// 5. Dual-column numbered diff (`10 10 │   code`, `11    │ - code`, `   11 │ + code`).
+	const dualParsed = parseDiff(" 10  10 │   const a = 1;\n 11     │ - const b = 2;\n     11 │ + const b = 3;");
+	assert.equal(dualParsed.lineNumberMode, "dual");
+	assert.equal(dualParsed.addedCount, 1);
+	assert.equal(dualParsed.removedCount, 1);
+	assert.equal(dualParsed.lines[0]!.oldLine, 10);
+	assert.equal(dualParsed.lines[0]!.newLine, 10);
+	assert.equal(dualParsed.lines[1]!.oldLine, 11);
+	assert.equal(dualParsed.lines[2]!.newLine, 11);
+
+	// 6. Sign-before-number diff (Pi edit format: ` 120 code`, `-121 old`, `+121 new`).
+	const editParsed = parseDiff(" 120 const a = 1;\n-121 const b = 2;\n+121 const b = 3;");
+	assert.equal(editParsed.lineNumberMode, "single");
+	assert.equal(editParsed.addedCount, 1);
+	assert.equal(editParsed.removedCount, 1);
+	assert.equal(editParsed.lines[0]!.oldLine, 120);
+	assert.equal(editParsed.lines[1]!.content, "const b = 2;");
+	assert.equal(editParsed.lines[2]!.content, "const b = 3;");
+
+	// 7. False-positive protection: context line whose code starts with `-1` stays context.
+	const negLiteral = parseDiff(" 319     -1\n 320 +   -2");
+	assert.equal(negLiteral.lineNumberMode, "single");
+	assert.equal(negLiteral.lines[0]!.kind, "context");
+	assert.equal(negLiteral.lines[1]!.kind, "add");
+	assert.equal(negLiteral.removedCount, 0);
+	assert.equal(negLiteral.addedCount, 1);
+});
+
+test("reinstalling markdown patch across reload invalidates existing Markdown render caches", () => {
+	const darkTheme = createMockPiTheme("dark");
+	let cfg: MarkdownRenderConfig = { ...DEFAULT_CONFIG, diffs: false };
+	const uninstall1 = installMarkdownPatch({
+		getConfig: () => cfg,
+		getPillBgAnsi: () => "",
+		getPiTheme: () => darkTheme,
+	});
+	const md = new Markdown("```diff\n-old\n+new\n```", 0, 0, createTestTheme());
+	const first = md.render(50);
+	assert.ok(!first.some((l) => l.includes("\x1b[48;2;15;42;36m")));
+	uninstall1();
+
+	// Simulate /reload: fresh patch install with diffs enabled, without explicitly calling bumpRenderVersion().
+	cfg = { ...DEFAULT_CONFIG, diffs: true };
+	const uninstall2 = installMarkdownPatch({
+		getConfig: () => cfg,
+		getPillBgAnsi: () => "",
+		getPiTheme: () => darkTheme,
+	});
+	try {
+		const second = md.render(50);
+		assert.ok(
+			second.some((l) => l.includes("\x1b[48;2;15;42;36m")),
+			"existing Markdown instance should invalidate cache after patch reinstall",
+		);
+	} finally {
+		uninstall2();
+	}
+});
