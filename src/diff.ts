@@ -274,7 +274,7 @@ export function isDiffLang(lang: string | undefined): boolean {
 }
 
 function diffBaseLabel(lang: string | undefined): string {
-	return splitCombinedDiffTag(lang)?.base ?? (languageLabel(lang) || "diff");
+	return splitCombinedDiffTag(lang)?.base ?? "diff";
 }
 
 export function normalizeLangHint(raw: string | undefined): string | undefined {
@@ -1487,6 +1487,121 @@ function tryParseNumberedDiff(
 	}
 
 	return undefined;
+}
+
+const IMPLICIT_DIFF_EXCLUDED_LANGS = new Set([
+	"markdown",
+	"md",
+	"mdx",
+	"mermaid",
+	"math",
+	"latex",
+	"tex",
+	"katex",
+	"suggestion",
+]);
+
+const PLAIN_FENCE_LANGS = new Set(["text", "plaintext", "txt", "plain", "raw", "log", "output", "console"]);
+
+const IMPLICIT_STATEMENT_RE =
+	/[=:;{}()]|\b(?:if|else|elif|for|while|def|class|return|raise|import|from|const|let|var|func|fn|pub|struct|typedef|namespace)\b/;
+
+/**
+ * Strictly detect unambiguous unified diffs (`diff --git` / `@@ -a +b @@`) or pre-numbered PR diffs
+ * (e.g. `419 +   if ...`, `R 122   ...`) even when fenced under a code language (like ```python) or
+ * bare ``` fence. Returns `{ langHint }` when matched, or `undefined` to leave normal code untouched.
+ */
+export function detectImplicitDiff(
+	code: string,
+	lang: string | undefined,
+): { langHint?: string } | undefined {
+	if (!code || isDiffLang(lang)) return undefined;
+	const label = languageLabel(lang).toLowerCase();
+	if (label && IMPLICIT_DIFF_EXCLUDED_LANGS.has(label)) return undefined;
+
+	const langHint = label && !PLAIN_FENCE_LANGS.has(label) ? normalizeLangHint(label) : undefined;
+	const rawLines = code.replace(/\r\n/g, "\n").split("\n");
+
+	// 1. Unambiguous unified diff (`diff --git ...` or `@@ -old +new @@` hunk header + change lines).
+	let hasGitDiffHeader = false;
+	let hasUnifiedHunk = false;
+	for (const raw of rawLines) {
+		if (raw.startsWith("diff --git ")) {
+			hasGitDiffHeader = true;
+			break;
+		}
+		if (HUNK_RE.test(raw)) {
+			hasUnifiedHunk = true;
+			break;
+		}
+	}
+	if (hasGitDiffHeader || hasUnifiedHunk) {
+		const parsed = parseDiff(code, langHint);
+		if (parsed.addedCount + parsed.removedCount >= 1) {
+			return { langHint };
+		}
+	}
+
+	// 2. Unambiguous pre-numbered PR diff (e.g. ```python containing `419 +   if ...`).
+	const numbered = tryParseNumberedDiff(rawLines, langHint);
+	if (!numbered || numbered.addedCount + numbered.removedCount < 1) return undefined;
+
+	// Verify line numbers are strictly monotonic on both old/new tracks (no backwards jumps).
+	let prevOld = 0;
+	let prevNew = 0;
+	const distinctNums = new Set<number>();
+	let hasNumberedContext = false;
+	let hasIndentedChange = false;
+	let hasStatementChange = false;
+
+	for (const line of numbered.lines) {
+		if (line.oldLine !== undefined) {
+			if (line.oldLine < prevOld) return undefined;
+			prevOld = line.oldLine;
+			distinctNums.add(line.oldLine);
+		}
+		if (line.newLine !== undefined) {
+			if (line.newLine < prevNew) return undefined;
+			prevNew = line.newLine;
+			distinctNums.add(line.newLine);
+		}
+		if (line.kind === "context" && (line.oldLine !== undefined || line.newLine !== undefined)) {
+			hasNumberedContext = true;
+		}
+		if (line.kind === "add" || line.kind === "remove") {
+			if (line.content.startsWith("  ") || /[+-]\s{2,}\S/.test(line.raw)) {
+				hasIndentedChange = true;
+			}
+			if (IMPLICIT_STATEMENT_RE.test(line.content)) {
+				hasStatementChange = true;
+			}
+		}
+	}
+
+	const hasSameLineReplace =
+		numbered.addedCount >= 1 && numbered.removedCount >= 1 && distinctNums.size >= 1;
+	if (distinctNums.size < 2 && !hasSameLineReplace) return undefined;
+
+	// Structural non-arithmetic guard so math lines like `1 + 2\n2 + 3` never false-trigger.
+	const hasStrongGutter =
+		numbered.lineNumberMode === "dual" ||
+		rawLines.some(
+			(r) => /^\s*[RL]\s+\d+/.test(r) || /[│|]/.test(r) || /^[+-]\s*\d+(?:\s|$)/.test(r),
+		);
+	const hasBothAddAndRemove = numbered.addedCount > 0 && numbered.removedCount > 0;
+	const hasMultiLineCodeBlock = distinctNums.size >= 3 && hasStatementChange;
+
+	if (
+		!hasStrongGutter &&
+		!hasNumberedContext &&
+		!hasBothAddAndRemove &&
+		!hasIndentedChange &&
+		!hasMultiLineCodeBlock
+	) {
+		return undefined;
+	}
+
+	return { langHint };
 }
 
 function resolveMissingFileLanguages(parsed: ParsedDiff, contextLangHint?: string): ParsedDiff {

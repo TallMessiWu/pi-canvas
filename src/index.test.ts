@@ -24,6 +24,7 @@ import {
 } from "./config.ts";
 import {
 	computeIntraLineDiff,
+	detectImplicitDiff,
 	extractDiffSubLang,
 	inferLanguageFromCode,
 	inferLanguageFromMarkdownContext,
@@ -2028,4 +2029,94 @@ test("diff syntax highlighting infers language from code, preceding Markdown con
 		uninstall();
 	}
 });
+
+test("implicit diff detection renders mis-tagged ```python and bare ``` diffs while leaving normal code untouched", () => {
+	const darkTheme = createMockPiTheme("dark");
+	const syntaxTheme: MarkdownTheme = {
+		...createTestTheme(),
+		highlightCode: (code: string) =>
+			code.split("\n").map((line) =>
+				line.replace(/\b(if|else|return|const)\b/g, "\x1b[38;2;255;123;114m$1\x1b[39m"),
+			),
+	};
+
+	// False-positive guards.
+	assert.equal(detectImplicitDiff("1 + 2\n2 + 3\n3 + 4", "python"), undefined);
+	assert.equal(detectImplicitDiff("3609:     output = torch._scaled_mm(\n3610:         qinput,\n3611:     )", "python"), undefined);
+	assert.equal(detectImplicitDiff("10 +   foo()\n5 +   bar()", "python"), undefined);
+	assert.equal(detectImplicitDiff("419 +   if ok:\n420 +       return True", "suggestion"), undefined);
+	assert.equal(detectImplicitDiff("419 +   if ok:\n420 +       return True", "markdown"), undefined);
+
+	// True positives: PR #56433 ```python anchored diff + bare ``` unified diff.
+	const prDoc = [
+		"**锚定 diff 片段**：",
+		"```python",
+		'419 +            if getattr(self.quant_config, "online_fp8_layout", False):',
+		"420 +                _hold_like_online_fp8(layer)",
+		"421 +            else:",
+		"422 +                layer.weight.data = layer.weight.data.t()",
+		"```",
+		"",
+		"参考代码：",
+		"```python",
+		"3609:             output = torch._scaled_mm(",
+		"3610:                 qinput,",
+		"3611:             )",
+		"```",
+		"",
+		"裸围栏 unified diff：",
+		"```",
+		"@@ -1,3 +1,3 @@",
+		" const a = 1;",
+		"-const b = 2;",
+		"+const b = 3;",
+		"```",
+	].join("\n");
+
+	let cfg: MarkdownRenderConfig = { ...DEFAULT_CONFIG, diffs: true };
+	const uninstall = installMarkdownPatch({
+		getConfig: () => cfg,
+		getPillBgAnsi: () => "",
+		getPiTheme: () => darkTheme,
+	});
+	try {
+		bumpRenderVersion();
+		const md = new Markdown(prDoc, 0, 0, syntaxTheme);
+		const lines = md.render(88);
+		const plainLines = plain(lines);
+
+		// 1. Mis-tagged ```python diff renders as `diff · python  +4` with toolSuccessBg + Python syntax highlight.
+		assert.ok(
+			plainLines.some((l) => l.includes("╭─ diff · python") && l.includes("+4")),
+			`expected implicit diff · python header:\n${plainLines.join("\n")}`,
+		);
+		const addIfRow = lines.find((l) => stripTerminalSequences(l).includes("online_fp8_layout"))!;
+		assert.ok(addIfRow.includes("\x1b[48;2;15;42;36m"), "implicit python diff row should have toolSuccessBg");
+		assert.ok(addIfRow.includes("\x1b[38;2;255;123;114mif\x1b[39m"), "implicit python diff row should keep syntax highlight");
+		assert.ok(stripTerminalSequences(addIfRow).includes("419 │ +"));
+
+		// 2. Colon-numbered ```python reference stays a plain python code box without diff backgrounds.
+		assert.ok(
+			plainLines.some((l) => l.includes("╭─ python ") && !l.includes("diff")),
+			"colon-numbered python block should stay a normal python code box",
+		);
+		const refRow = lines.find((l) => stripTerminalSequences(l).includes("3609:"))!;
+		assert.ok(!refRow.includes("\x1b[48;2;15;42;36m"), "normal python block must not get diff bg");
+
+		// 3. Bare ``` unified diff renders with hunk + remove + add backgrounds.
+		const bareRem = lines.find((l) => stripTerminalSequences(l).includes("const b = 2;"))!;
+		const bareAdd = lines.find((l) => stripTerminalSequences(l).includes("const b = 3;"))!;
+		assert.ok(bareRem.includes("\x1b[48;2;38;20;24m"));
+		assert.ok(bareAdd.includes("\x1b[48;2;15;42;36m"));
+
+		// 4. Disabling config.diffs also disables implicit diff rendering.
+		cfg = { ...DEFAULT_CONFIG, diffs: false };
+		bumpRenderVersion();
+		const disabledLines = md.render(88);
+		assert.ok(!disabledLines.some((l) => l.includes("\x1b[48;2;15;42;36m")));
+	} finally {
+		uninstall();
+	}
+});
+
 

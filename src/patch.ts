@@ -23,6 +23,7 @@ import {
 import { normalizeInlineHtmlTokens, parseCallout, renderCallout } from "./callout.ts";
 import type { MarkdownRenderConfig } from "./config.ts";
 import {
+	detectImplicitDiff,
 	inferLanguageFromMarkdownContext,
 	isDiffLang,
 	renderDiffBox,
@@ -1132,8 +1133,15 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 					return slot!.original.renderToken.call(this, token, width, nextTokenType, styleContext);
 				}
 
-				if (isDiff && config.diffs) {
+				const implicitDiff =
+					!isDiff && config.diffs ? detectImplicitDiff(codeToken.text, codeToken.lang) : undefined;
+				if ((isDiff || implicitDiff) && config.diffs) {
 					const piTheme = getPiTheme();
+					const effectiveDiffLang = isDiff
+						? codeToken.lang
+						: implicitDiff?.langHint
+							? `diff:${implicitDiff.langHint}`
+							: "diff";
 					const contextLangHint = inferLanguageFromMarkdownContext(
 						extractPrecedingMarkdownSlice(this.text, codeToken),
 					);
@@ -1141,7 +1149,7 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 						const buttons: BoxButton[] = full ? [makeCopyButton()] : [];
 						const boxed = renderDiffBox({
 							code: codeToken.text,
-							lang: codeToken.lang,
+							lang: effectiveDiffLang,
 							contextLangHint,
 							width,
 							theme: this.theme,
@@ -1158,7 +1166,7 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 					} else {
 						const rendered = renderDiffLines({
 							code: codeToken.text,
-							lang: codeToken.lang,
+							lang: effectiveDiffLang,
 							contextLangHint,
 							width,
 							theme: this.theme,
