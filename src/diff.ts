@@ -91,6 +91,8 @@ export interface DiffSpan {
 export interface DiffRenderOptions {
 	code: string;
 	lang?: string;
+	/** Optional fallback language inferred from surrounding Markdown context (used only when neither file header, fence sub-lang, nor code heuristics resolve a language). */
+	contextLangHint?: string;
 	width: number;
 	theme: MarkdownTheme;
 	piTheme?: DiffThemeLike;
@@ -113,6 +115,12 @@ const EXT_TO_LANG: Record<string, string> = {
 	cjs: "javascript",
 	py: "python",
 	pyi: "python",
+	pyw: "python",
+	pyx: "python",
+	pxd: "python",
+	bzl: "python",
+	bazel: "python",
+	star: "python",
 	rb: "ruby",
 	rs: "rust",
 	go: "go",
@@ -131,28 +139,43 @@ const EXT_TO_LANG: Record<string, string> = {
 	cxx: "cpp",
 	hpp: "cpp",
 	hh: "cpp",
+	hxx: "cpp",
+	inl: "cpp",
+	ipp: "cpp",
+	tpp: "cpp",
+	cu: "cpp",
+	cuh: "cpp",
+	hip: "cpp",
 	cs: "csharp",
 	php: "php",
 	sh: "bash",
 	bash: "bash",
 	zsh: "bash",
-	fish: "fish",
+	fish: "bash",
 	ps1: "powershell",
 	sql: "sql",
 	html: "html",
 	htm: "html",
 	css: "css",
 	scss: "scss",
-	sass: "sass",
+	sass: "scss",
 	less: "less",
 	json: "json",
 	jsonc: "json",
+	json5: "json",
+	jsonl: "json",
+	ndjson: "json",
 	yaml: "yaml",
 	yml: "yaml",
-	toml: "toml",
+	toml: "ini",
+	ini: "ini",
+	cfg: "ini",
+	conf: "ini",
+	properties: "properties",
 	xml: "xml",
 	svg: "xml",
 	md: "markdown",
+	mdx: "markdown",
 	markdown: "markdown",
 	lua: "lua",
 	perl: "perl",
@@ -169,10 +192,43 @@ const EXT_TO_LANG: Record<string, string> = {
 	graphql: "graphql",
 	gql: "graphql",
 	proto: "protobuf",
-	tf: "hcl",
-	hcl: "hcl",
+	tf: "ini",
+	hcl: "ini",
 	vue: "html",
 	svelte: "html",
+	mk: "makefile",
+	mak: "makefile",
+	cmake: "cmake",
+	glsl: "glsl",
+	vert: "glsl",
+	frag: "glsl",
+	comp: "glsl",
+	geom: "glsl",
+};
+
+const LANG_ALIASES: Record<string, string> = {
+	"c++": "cpp",
+	"c#": "csharp",
+	cuda: "cpp",
+	cu: "cpp",
+	cuh: "cpp",
+	hip: "cpp",
+	golang: "go",
+	shell: "bash",
+	shellscript: "bash",
+	py3: "python",
+	python3: "python",
+	starlark: "python",
+	cython: "python",
+	ts: "typescript",
+	tsx: "typescript",
+	js: "javascript",
+	jsx: "javascript",
+	rs: "rust",
+	rb: "ruby",
+	kt: "kotlin",
+	yml: "yaml",
+	toml: "ini",
 };
 
 const FILE_META_PREFIXES = [
@@ -201,32 +257,335 @@ type Rgb = [number, number, number];
 // Language detection helpers
 // ============================================================================
 
+function splitCombinedDiffTag(rawLang: string | undefined): { base: string; suffix?: string } | undefined {
+	if (!rawLang) return undefined;
+	const first = languageLabel(rawLang).toLowerCase();
+	if (!first) return undefined;
+	if (DIFF_LANGS.has(first)) return { base: first };
+	const match = /^(diff|patch|udiff|unified)[:.-](.+)$/.exec(first);
+	if (match) {
+		return { base: match[1]!, suffix: match[2]! };
+	}
+	return undefined;
+}
+
 export function isDiffLang(lang: string | undefined): boolean {
-	if (!lang) return false;
-	return DIFF_LANGS.has(languageLabel(lang).toLowerCase());
+	return splitCombinedDiffTag(lang) !== undefined;
+}
+
+function diffBaseLabel(lang: string | undefined): string {
+	return splitCombinedDiffTag(lang)?.base ?? (languageLabel(lang) || "diff");
+}
+
+export function normalizeLangHint(raw: string | undefined): string | undefined {
+	if (!raw) return undefined;
+	const cleaned = raw.replace(/^["']|["']$/g, "").trim();
+	if (!cleaned) return undefined;
+	const fromPath = detectLanguageFromPath(cleaned);
+	if (fromPath) return fromPath;
+	const lower = cleaned.toLowerCase();
+	if (DIFF_LANGS.has(lower)) return undefined;
+	if (LANG_ALIASES[lower]) return LANG_ALIASES[lower];
+	if (EXT_TO_LANG[lower]) return EXT_TO_LANG[lower];
+	if (/^[a-z][a-z0-9_+-]{0,20}$/.test(lower)) return lower;
+	return undefined;
 }
 
 export function extractDiffSubLang(lang: string | undefined): string | undefined {
 	if (!lang) return undefined;
+	const combined = splitCombinedDiffTag(lang);
+	if (combined?.suffix) {
+		const resolved = normalizeLangHint(combined.suffix);
+		if (resolved) return resolved;
+	}
 	const parts = lang.trim().split(/\s+/);
-	if (parts.length < 2) return undefined;
-	const candidate = parts[1]!;
-	if (!candidate || candidate.includes("=")) return undefined;
-	return candidate;
+	for (let i = 1; i < parts.length; i++) {
+		const part = parts[i]!;
+		if (!part) continue;
+		const kv = /^(?:lang|language|title|file|path)=(.+)$/i.exec(part);
+		if (kv) {
+			const resolved = normalizeLangHint(kv[1]);
+			if (resolved) return resolved;
+			continue;
+		}
+		if (!part.includes("=")) {
+			const resolved = normalizeLangHint(part);
+			if (resolved) return resolved;
+		}
+	}
+	return undefined;
 }
 
 export function detectLanguageFromPath(filePath: string | undefined): string | undefined {
 	if (!filePath) return undefined;
-	const cleaned = filePath.replace(/^["']|["']$/g, "").trim();
+	let cleaned = filePath.replace(/^["']|["']$/g, "").trim();
 	if (!cleaned || cleaned === "/dev/null") return undefined;
+	// Strip trailing `:line(:col)` or `#L123-L145` suffixes common in review citations.
+	cleaned = cleaned.replace(/(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)$/i, "");
 	const base = cleaned.split("/").pop()?.toLowerCase() ?? "";
 	if (!base) return undefined;
 	if (base === "dockerfile" || base.startsWith("dockerfile.")) return "dockerfile";
 	if (base === "makefile" || base === "gnumakefile") return "makefile";
 	if (base === "cmakelists.txt") return "cmake";
+	if (base === "build" || base === "build.bazel" || base === "workspace" || base === "sconstruct" || base === "sconscript") {
+		return "python";
+	}
 	const dot = base.lastIndexOf(".");
 	if (dot <= 0 || dot === base.length - 1) return undefined;
 	return EXT_TO_LANG[base.slice(dot + 1)];
+}
+
+/**
+ * Extract the nearest file-path language hint from Markdown prose immediately preceding a diff fence.
+ * Ignores HTTP(S) URLs so web domains never trigger false extensions.
+ */
+export function inferLanguageFromMarkdownContext(precedingText: string | undefined): string | undefined {
+	if (!precedingText) return undefined;
+	const sanitized = precedingText.replace(/https?:\/\/\S+/gi, " ");
+	let lastCodeLang: string | undefined;
+	let lastAnyLang: string | undefined;
+
+	const consider = (candidate: string): void => {
+		const lang = detectLanguageFromPath(candidate);
+		if (!lang) return;
+		lastAnyLang = lang;
+		if (lang !== "markdown") lastCodeLang = lang;
+	};
+
+	// Match backticked spans, file:// URLs, markdown link labels/paths, or bare file paths with extensions.
+	const tokenRe =
+		/`([^`\n]{1,200})`|file:\/\/([^\s)>'"`]+)|\[([^\]\n]{1,160})\]\([^)\n]+\)|(?<![A-Za-z0-9_])((?:[\w.@-]+\/)*[\w.-]+\.[A-Za-z][A-Za-z0-9]{0,7}(?::\d+(?::\d+)?)?)/g;
+	let match: RegExpExecArray | null;
+	while ((match = tokenRe.exec(sanitized)) !== null) {
+		const candidate = match[1] ?? match[2] ?? match[3] ?? match[4];
+		if (!candidate) continue;
+		if (match[1]) {
+			// Inside backticks, there may be a path followed by extra words (`foo/bar.py line 10`).
+			const firstTok = candidate.trim().split(/\s+/)[0];
+			if (firstTok) consider(firstTok);
+		} else {
+			consider(candidate);
+		}
+	}
+
+	return lastCodeLang ?? lastAnyLang;
+}
+
+/**
+ * Conservative, zero-dependency language inference for headerless diff snippets.
+ * Only returns a language when strong syntax signals cross a strict confidence threshold,
+ * preventing false positives on plain prose or tiny ambiguous fragments.
+ */
+export function inferLanguageFromCode(codeLines: readonly string[]): string | undefined {
+	const lines = codeLines.map((l) => l.trim()).filter((l) => l.length > 0);
+	if (lines.length === 0) return undefined;
+
+	const scores: Record<string, number> = {
+		python: 0,
+		typescript: 0,
+		javascript: 0,
+		cpp: 0,
+		rust: 0,
+		go: 0,
+		java: 0,
+		bash: 0,
+		sql: 0,
+		json: 0,
+		yaml: 0,
+	};
+
+	let jsonLikeLines = 0;
+	let yamlLikeLines = 0;
+	let semicolonLines = 0;
+
+	for (const line of lines) {
+		const endsSemi = /;\s*(?:\/\/.*)?$/.test(line);
+		if (endsSemi) semicolonLines++;
+
+		// Python signals
+		if (/^(?:async\s+)?def\s+[A-Za-z_]\w*\s*\(/.test(line)) scores.python += 4;
+		if (/^class\s+[A-Za-z_]\w*(?:\s*\([^)]*\))?\s*:/.test(line)) scores.python += 4;
+		if (/\b(?:is\s+not\s+None|is\s+None)\b/.test(line)) scores.python += 4;
+		if (/\b(?:self|cls)\.[A-Za-z_]\w*/.test(line)) scores.python += 3;
+		if (/^from\s+[A-Za-z_][\w.]*\s+import\s+/.test(line)) scores.python += 4;
+		if (/^import\s+[A-Za-z_][\w.]*(?:\s+as\s+\w+)?\s*$/.test(line)) scores.python += 2;
+		if (/^elif\b.*:\s*(?:#.*)?$/.test(line)) scores.python += 4;
+		if (/^raise\s+[A-Z]\w*/.test(line)) scores.python += 3;
+		if (/^except(?:\s+[\w.(),\s]+)?(?:\s+as\s+\w+)?\s*:/.test(line)) scores.python += 4;
+		if (/^with\s+.+:\s*(?:#.*)?$/.test(line)) scores.python += 3;
+		if (/^(?:if|for|while|try|finally|else)\b.*:\s*(?:#.*)?$/.test(line) && !endsSemi && !line.includes("{")) {
+			scores.python += 2;
+		}
+		if (/\b(?:None|True|False)\b/.test(line) && (/[=:(\[,]/.test(line) || /\b(?:return|if|elif|assert)\b/.test(line))) {
+			scores.python += 1;
+		}
+		if (/\b(?:isinstance|enumerate|getattr|setattr|hasattr|super)\s*\(/.test(line)) scores.python += 2;
+		if (/\bf["'][^"']*\{[^}]+\}/.test(line)) scores.python += 2;
+		if (/^@[A-Za-z_][\w.]*(?:\(|$)/.test(line) && !/^@Override\b/.test(line)) scores.python += 1;
+
+		// TypeScript / JavaScript signals
+		if (/^(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+\w*\s*\(/.test(line)) {
+			scores.javascript += 3;
+			scores.typescript += 3;
+		}
+		if (/^(?:export\s+)?(?:const|let|var)\s+[\w{[\s,]+\s*(?::|=)/.test(line)) {
+			scores.javascript += 2;
+			scores.typescript += 2;
+		}
+		if (/^import\s+(?:type\s+)?(?:\{[^}]+\}|\*\s+as\s+\w+|\w+)\s+from\s+["']/.test(line)) {
+			scores.javascript += 3;
+			scores.typescript += 4;
+		}
+		if (/=>\s*(?:\{|\(|[A-Za-z0-9_"'`])/.test(line) && !/^\s*fn\b/.test(line)) {
+			scores.javascript += 2;
+			scores.typescript += 2;
+		}
+		if (/\bconsole\.(?:log|warn|error|debug|info)\s*\(/.test(line)) {
+			scores.javascript += 3;
+			scores.typescript += 3;
+		}
+		if (/===|!==/.test(line)) {
+			scores.javascript += 2;
+			scores.typescript += 2;
+		}
+		if (/^(?:export\s+)?interface\s+[A-Z]\w*/.test(line)) scores.typescript += 4;
+		if (/^(?:export\s+)?type\s+[A-Z]\w*(?:<[^>]+>)?\s*=/.test(line)) scores.typescript += 4;
+		if (/:\s*(?:string|number|boolean|unknown|never|void|readonly\s|Record<|Promise<|Array<|Map<|Set<)/.test(line)) {
+			scores.typescript += 3;
+		}
+		if (/\bas\s+(?:const|unknown|any)\b/.test(line)) scores.typescript += 2;
+
+		// C / C++ / CUDA signals
+		if (/^#\s*include\s*[<"]/.test(line)) scores.cpp += 5;
+		if (/\bstd::[A-Za-z_]\w*/.test(line)) scores.cpp += 4;
+		if (/\bnullptr\b/.test(line)) scores.cpp += 4;
+		if (/^template\s*</.test(line)) scores.cpp += 4;
+		if (/^namespace\s+[A-Za-z_]\w*/.test(line)) scores.cpp += 4;
+		if (/\b(?:__global__|__device__|__host__|__shared__|constexpr|typename|static_cast|reinterpret_cast|dynamic_cast)\b/.test(line)) {
+			scores.cpp += 4;
+		}
+		if (/\b(?:threadIdx|blockIdx|blockDim|gridDim)\.[xyz]\b/.test(line)) scores.cpp += 4;
+		if (/\b(?:uint8_t|uint16_t|uint32_t|uint64_t|int8_t|int16_t|int32_t|int64_t|size_t|ssize_t|ptrdiff_t)\b/.test(line)) {
+			scores.cpp += 3;
+		}
+		if (/^(?:static\s+|inline\s+|extern\s+)?(?:const\s+)?(?:void|int|char|float|double|long|short|unsigned|bool|auto)\s+\*?[A-Za-z_]\w*\s*(?:\(|=|;)/.test(line)) {
+			scores.cpp += 2;
+		}
+		if (/->[A-Za-z_]\w*/.test(line) && endsSemi) scores.cpp += 2;
+
+		// Rust signals
+		if (/^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+[A-Za-z_]\w*/.test(line)) scores.rust += 4;
+		if (/\blet\s+mut\s+[A-Za-z_]\w*/.test(line)) scores.rust += 4;
+		if (/^(?:pub\s+)?(?:struct|enum|trait|impl)\s+[A-Za-z_]\w*/.test(line)) scores.rust += 3;
+		if (/\b(?:Option|Result|Vec|Box|Arc|Rc|HashMap|BTreeMap)</.test(line)) scores.rust += 3;
+		if (/\b(?:println!|eprintln!|format!|vec!|assert_eq!|assert_ne!|panic!|todo!|unimplemented!)\(/.test(line)) {
+			scores.rust += 4;
+		}
+		if (/&(?:mut\s+)?self\b/.test(line)) scores.rust += 4;
+		if (/^use\s+[A-Za-z_]\w*::/.test(line)) scores.rust += 4;
+
+		// Go signals
+		if (/^package\s+[a-z]\w*\s*$/.test(line)) scores.go += 4;
+		if (/^func\s+(?:\([^)]+\)\s*)?[A-Za-z_]\w*\s*\(/.test(line)) scores.go += 4;
+		if (/\bif\s+err\s*!=\s*nil\b/.test(line)) scores.go += 4;
+		if (/\b[A-Za-z_]\w*\s*:=\s*/.test(line) && !endsSemi && !line.startsWith("if ") && !line.startsWith("while ")) {
+			scores.go += 2;
+		}
+		if (/^type\s+[A-Za-z_]\w*\s+(?:struct|interface)\s*\{/.test(line)) scores.go += 4;
+		if (/\bfmt\.[A-Z]\w*\(/.test(line)) scores.go += 3;
+		if (/^(?:defer|go)\s+[A-Za-z_]\w*/.test(line)) scores.go += 3;
+
+		// Java signals
+		if (/^(?:public|private|protected)\s+(?:static\s+)?(?:final\s+)?(?:class|interface|enum|record)\s+[A-Z]\w*/.test(line)) {
+			scores.java += 4;
+		}
+		if (/\bSystem\.out\.print/.test(line)) scores.java += 4;
+		if (/^@Override\s*$/.test(line)) scores.java += 4;
+		if (/^import\s+(?:static\s+)?[a-z][\w.]+\.[A-Za-z_*]+;\s*$/.test(line)) scores.java += 3;
+
+		// Bash / Shell signals
+		if (/^#!\/.*\b(?:ba|z|da|k|a)?sh\b/.test(line)) scores.bash += 5;
+		if (/^(?:fi|done|esac)\s*$/.test(line)) scores.bash += 4;
+		if (/^if\s+\[\[?\s+/.test(line)) scores.bash += 4;
+		if (/^export\s+[A-Z_][A-Z0-9_]*=/.test(line)) scores.bash += 3;
+		if (/\$\{[A-Za-z_]\w*[^}]*\}/.test(line) && !/\b(?:const|let|var|return)\b/.test(line)) {
+			scores.bash += 2;
+		}
+		if (/^local\s+[A-Za-z_]\w*=/.test(line)) scores.bash += 3;
+
+		// SQL signals
+		if (/\b(?:SELECT\s+.+\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|CREATE\s+(?:OR\s+REPLACE\s+)?(?:TABLE|VIEW|INDEX)|ALTER\s+TABLE)\b/i.test(line)) {
+			scores.sql += 4;
+		}
+
+		// JSON / YAML line counters
+		if (/^(?:"[^"]+"\s*:\s*.+|\{|\}|\[|\]|"[^"]+",?)$/.test(line)) {
+			jsonLikeLines++;
+		}
+		if (
+			/^(?:-\s+)?[A-Za-z_][\w.-]*:\s*(?:\S.*)?$/.test(line) &&
+			!endsSemi &&
+			!/,\s*(?:\/\/.*|#.*)?$/.test(line) &&
+			!/[{}]/.test(line)
+		) {
+			yamlLikeLines++;
+		}
+	}
+
+	// Penalize Python if statements consistently end with semicolons.
+	if (semicolonLines >= 2 && semicolonLines >= Math.ceil(lines.length * 0.5)) {
+		scores.python = Math.max(0, scores.python - 4);
+	}
+
+	// Score JSON / YAML only when no imperative code language claimed the snippet.
+	const maxCodeScore = Math.max(
+		scores.python!,
+		scores.typescript!,
+		scores.javascript!,
+		scores.cpp!,
+		scores.rust!,
+		scores.go!,
+		scores.java!,
+		scores.bash!,
+		scores.sql!,
+	);
+	if (maxCodeScore < 3) {
+		const hasJsonKey = lines.some((l) => /^"[^"]+"\s*:/.test(l));
+		if (hasJsonKey && jsonLikeLines >= 2 && jsonLikeLines === lines.length) {
+			scores.json = 4;
+		} else if (yamlLikeLines >= 2 && yamlLikeLines === lines.length && semicolonLines === 0) {
+			scores.yaml = 3;
+		}
+	}
+
+	// Prefer TypeScript over JavaScript when scores tie only if TS-specific features weren't absent;
+	// if JS and TS are tied (only shared JS constructs matched), prefer typescript since TS grammar
+	// is a clean superset in highlight.js.
+	const order = [
+		"python",
+		"typescript",
+		"cpp",
+		"rust",
+		"go",
+		"java",
+		"bash",
+		"sql",
+		"json",
+		"yaml",
+		"javascript",
+	] as const;
+
+	let bestLang: string | undefined;
+	let bestScore = 0;
+	for (const lang of order) {
+		const s = scores[lang] ?? 0;
+		if (s > bestScore) {
+			bestScore = s;
+			bestLang = lang;
+		}
+	}
+
+	return bestScore >= 3 ? bestLang : undefined;
 }
 
 function cleanDiffPath(rawPath: string): string | undefined {
@@ -1130,12 +1489,34 @@ function tryParseNumberedDiff(
 	return undefined;
 }
 
-export function parseDiff(code: string, langHint?: string): ParsedDiff {
+function resolveMissingFileLanguages(parsed: ParsedDiff, contextLangHint?: string): ParsedDiff {
+	for (let fi = 0; fi < parsed.files.length; fi++) {
+		const file = parsed.files[fi]!;
+		if (file.lang) continue;
+		const codeLines: string[] = [];
+		for (const line of parsed.lines) {
+			if (line.fileIndex !== fi) continue;
+			if (line.kind === "add" || line.kind === "remove" || line.kind === "context") {
+				codeLines.push(line.content);
+			}
+		}
+		const inferred = inferLanguageFromCode(codeLines);
+		if (inferred) {
+			file.lang = inferred;
+		} else if (contextLangHint) {
+			file.lang = contextLangHint;
+		}
+	}
+	return parsed;
+}
+
+export function parseDiff(code: string, langHint?: string, contextLangHint?: string): ParsedDiff {
 	const rawLines = code.replace(/\r\n/g, "\n").split("\n");
-	const defaultLang = langHint ? detectLanguageFromPath(`file.${langHint}`) ?? langHint : undefined;
+	const defaultLang = normalizeLangHint(langHint);
+	const fallbackContextLang = normalizeLangHint(contextLangHint);
 
 	const numbered = tryParseNumberedDiff(rawLines, defaultLang);
-	if (numbered) return numbered;
+	if (numbered) return resolveMissingFileLanguages(numbered, fallbackContextLang);
 
 	const files: ParsedDiffFile[] = [];
 	const lines: ParsedDiffLine[] = [];
@@ -1379,16 +1760,19 @@ export function parseDiff(code: string, langHint?: string): ParsedDiff {
 		}
 	}
 
-	return {
-		lines,
-		files,
-		hasLineNumbers,
-		lineNumberMode: hasLineNumbers ? "dual" : "none",
-		maxOldLine,
-		maxNewLine,
-		addedCount,
-		removedCount,
-	};
+	return resolveMissingFileLanguages(
+		{
+			lines,
+			files,
+			hasLineNumbers,
+			lineNumberMode: hasLineNumbers ? "dual" : "none",
+			maxOldLine,
+			maxNewLine,
+			addedCount,
+			removedCount,
+		},
+		fallbackContextLang,
+	);
 }
 
 function allNonEmptyContextStartWithSpace(lines: readonly ParsedDiffLine[]): boolean {
@@ -1666,14 +2050,21 @@ function highlightDiffCodeLines(
 		const newTexts: string[] = [];
 		const oldIndices: number[] = [];
 		const oldTexts: string[] = [];
+		let hasRemoves = false;
 
 		for (let idx = 0; idx < parsed.lines.length; idx++) {
 			const line = parsed.lines[idx]!;
 			if (line.fileIndex !== fi) continue;
-			if (line.kind === "context" || line.kind === "add") {
+			if (line.kind === "context") {
+				newIndices.push(idx);
+				newTexts.push(line.content);
+				oldIndices.push(idx);
+				oldTexts.push(line.content);
+			} else if (line.kind === "add") {
 				newIndices.push(idx);
 				newTexts.push(line.content);
 			} else if (line.kind === "remove") {
+				hasRemoves = true;
 				oldIndices.push(idx);
 				oldTexts.push(line.content);
 			}
@@ -1692,12 +2083,15 @@ function highlightDiffCodeLines(
 			}
 		}
 
-		if (oldTexts.length > 0) {
+		if (hasRemoves && oldTexts.length > 0) {
 			try {
 				const out = theme.highlightCode(oldTexts.join("\n"), lang);
 				if (out.length === oldIndices.length) {
 					for (let k = 0; k < oldIndices.length; k++) {
-						highlighted.set(oldIndices[k]!, out[k]!);
+						const lineIdx = oldIndices[k]!;
+						if (parsed.lines[lineIdx]?.kind === "remove") {
+							highlighted.set(lineIdx, out[k]!);
+						}
 					}
 				}
 			} catch {
@@ -1717,7 +2111,7 @@ function buildDiffTitle(parsed: ParsedDiff, lang: string | undefined, palette: D
 	title: string;
 	titleSuffix?: TitleSuffix;
 } {
-	const baseLabel = languageLabel(lang) || "diff";
+	const baseLabel = diffBaseLabel(lang);
 	const namedFiles: string[] = [];
 	const seen = new Set<string>();
 	for (const f of parsed.files) {
@@ -1732,6 +2126,8 @@ function buildDiffTitle(parsed: ParsedDiff, lang: string | undefined, palette: D
 		title = `${baseLabel} · ${namedFiles[0]!}`;
 	} else if (namedFiles.length > 1) {
 		title = `${baseLabel} · ${namedFiles.length} files`;
+	} else if (parsed.files.length === 1 && parsed.files[0]?.lang) {
+		title = `${baseLabel} · ${parsed.files[0].lang}`;
 	}
 
 	const statPartsPlain: string[] = [];
@@ -1927,6 +2323,7 @@ export function renderDiffBox(options: DiffRenderOptions): string[] | undefined 
 	const {
 		code,
 		lang,
+		contextLangHint,
 		width,
 		theme,
 		piTheme,
@@ -1940,7 +2337,7 @@ export function renderDiffBox(options: DiffRenderOptions): string[] | undefined 
 	const innerWidth = width - 4;
 	if (innerWidth < 4) return undefined;
 
-	const parsed = parseDiff(code, extractDiffSubLang(lang));
+	const parsed = parseDiff(code, extractDiffSubLang(lang), contextLangHint);
 	const palette = resolveDiffPalette(piTheme, theme, { preserveOuterBg, outerBgAnsi });
 	const bodyLines = buildDiffFrameLines(parsed, innerWidth, theme, palette);
 	const { title, titleSuffix } = buildDiffTitle(parsed, lang, palette);
@@ -1971,6 +2368,7 @@ export function renderDiffLines(options: DiffRenderOptions): string[] {
 	const {
 		code,
 		lang,
+		contextLangHint,
 		width,
 		theme,
 		piTheme,
@@ -1979,7 +2377,7 @@ export function renderDiffLines(options: DiffRenderOptions): string[] {
 	} = options;
 
 	const safeWidth = Math.max(4, width);
-	const parsed = parseDiff(code, extractDiffSubLang(lang));
+	const parsed = parseDiff(code, extractDiffSubLang(lang), contextLangHint);
 	const palette = resolveDiffPalette(piTheme, theme, { preserveOuterBg, outerBgAnsi });
 	const frameLines = buildDiffFrameLines(parsed, safeWidth, theme, palette);
 	const bgRestore = preserveOuterBg ? palette.outerBgAnsi || "" : "\x1b[49m";

@@ -22,7 +22,13 @@ import {
 } from "./box.ts";
 import { normalizeInlineHtmlTokens, parseCallout, renderCallout } from "./callout.ts";
 import type { MarkdownRenderConfig } from "./config.ts";
-import { isDiffLang, renderDiffBox, renderDiffLines, type DiffThemeLike } from "./diff.ts";
+import {
+	inferLanguageFromMarkdownContext,
+	isDiffLang,
+	renderDiffBox,
+	renderDiffLines,
+	type DiffThemeLike,
+} from "./diff.ts";
 import { isMarkdownLang } from "./fence-repair.ts";
 import {
 	isClosedCodeFence,
@@ -63,6 +69,7 @@ interface InlineStyleContext {
 }
 
 interface MarkdownInternals {
+	text?: string;
 	paddingX?: number;
 	theme: MarkdownTheme;
 	defaultTextStyle?: {
@@ -240,6 +247,29 @@ function extractOuterBgAnsi(bgColor?: (text: string) => string): string {
 	} catch {
 		return "";
 	}
+}
+
+function extractPrecedingMarkdownSlice(source: string | undefined, codeToken: Tokens.Code): string {
+	if (!source) return "";
+	const normalized = source.replace(/\t/g, "   ");
+	let idx = codeToken.raw ? normalized.indexOf(codeToken.raw) : -1;
+	if (idx < 0 && codeToken.text) {
+		const firstLine = codeToken.text.split("\n").find((l) => l.trim().length > 0);
+		if (firstLine) {
+			const lineIdx = normalized.indexOf(firstLine);
+			if (lineIdx > 0) {
+				const before = normalized.slice(0, lineIdx);
+				const fenceIdx = Math.max(before.lastIndexOf("```"), before.lastIndexOf("~~~"));
+				if (fenceIdx >= 0) idx = fenceIdx;
+			}
+		}
+	}
+	if (idx <= 0) return "";
+	const start = Math.max(0, idx - 600);
+	const slice = normalized.slice(start, idx);
+	// Stop at the previous fenced code block so unrelated earlier diffs/code don't leak hints.
+	const prevFence = Math.max(slice.lastIndexOf("\n```"), slice.lastIndexOf("\n~~~"));
+	return prevFence >= 0 ? slice.slice(prevFence + 4) : slice;
 }
 
 export function defaultPillBgAnsi(): string {
@@ -1104,11 +1134,15 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 
 				if (isDiff && config.diffs) {
 					const piTheme = getPiTheme();
+					const contextLangHint = inferLanguageFromMarkdownContext(
+						extractPrecedingMarkdownSlice(this.text, codeToken),
+					);
 					if (config.codeBoxes) {
 						const buttons: BoxButton[] = full ? [makeCopyButton()] : [];
 						const boxed = renderDiffBox({
 							code: codeToken.text,
 							lang: codeToken.lang,
+							contextLangHint,
 							width,
 							theme: this.theme,
 							piTheme,
@@ -1125,6 +1159,7 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 						const rendered = renderDiffLines({
 							code: codeToken.text,
 							lang: codeToken.lang,
+							contextLangHint,
 							width,
 							theme: this.theme,
 							piTheme,

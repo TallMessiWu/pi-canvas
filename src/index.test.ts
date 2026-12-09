@@ -24,6 +24,9 @@ import {
 } from "./config.ts";
 import {
 	computeIntraLineDiff,
+	extractDiffSubLang,
+	inferLanguageFromCode,
+	inferLanguageFromMarkdownContext,
 	isDiffLang,
 	parseDiff,
 	renderDiffBox,
@@ -1914,3 +1917,115 @@ test("reinstalling markdown patch across reload invalidates existing Markdown re
 		uninstall2();
 	}
 });
+
+test("diff syntax highlighting infers language from code, preceding Markdown context, and combined fence tags", () => {
+	const darkTheme = createMockPiTheme("dark");
+	const calls: Array<{ lang?: string; code: string }> = [];
+	const syntaxTheme: MarkdownTheme = {
+		...createTestTheme(),
+		highlightCode: (code: string, lang?: string) => {
+			calls.push({ lang, code });
+			// Emit distinct keyword ANSI foreground so tests verify syntax colors survive row/emphasis backgrounds.
+			return code.split("\n").map((line) =>
+				line.replace(
+					/\b(if|is|not|raise|None|const|float|return|def)\b/g,
+					"\x1b[38;2;255;123;114m$1\x1b[39m",
+				),
+			);
+		},
+	};
+
+	// 1. Combined diff fence tags & metadata.
+	assert.equal(isDiffLang("diff:python"), true);
+	assert.equal(extractDiffSubLang("diff:python"), "python");
+	assert.equal(isDiffLang("diff-ts"), true);
+	assert.equal(extractDiffSubLang("diff-ts"), "typescript");
+	assert.equal(isDiffLang("patch.rs"), true);
+	assert.equal(extractDiffSubLang("patch.rs"), "rust");
+	assert.equal(extractDiffSubLang('diff title="csrc/moe/fused_moe.cu"'), "cpp");
+
+	// 2. Conservative heuristic: strong code signals infer accurately, plain prose stays undefined.
+	assert.equal(inferLanguageFromCode(["hello world", "goodbye world"]), undefined);
+	assert.equal(
+		inferLanguageFromCode([
+			"if runner_input.mega_moe is not None:",
+			"    if self._fused_int8_swiglu_limit is not None:",
+			'        raise RuntimeError("incompatible")',
+		]),
+		"python",
+	);
+	assert.equal(
+		inferLanguageFromCode(["#include <cuda_runtime.h>", "int tid = threadIdx.x;"]),
+		"cpp",
+	);
+	assert.equal(
+		inferLanguageFromMarkdownContext("In `csrc/moe/fused_moe.cu:120` (see https://example.com/a.html):"),
+		"cpp",
+	);
+
+	// 3. Full Markdown rendering:
+	//    a) Short ambiguous diff inherits language from preceding file mention (`src/config.ts`).
+	//    b) Headerless Python PR snippet right after prose mentioning `demo.ts` still infers `python`
+	//       (code signals take precedence over prose fallback) and layers syntax colors over green row bg.
+	const doc = [
+		"Update `src/config.ts`:",
+		"```diff",
+		"  10   timeout: 3000,",
+		"  11 - retries: 2,",
+		"  11 + retries: 5,",
+		"```",
+		"",
+		"Compare with `demo.ts`, here is the PR snippet:",
+		"```diff",
+		"   319          if runner_input.mega_moe is not None:",
+		"   320 +            if self._fused_int8_swiglu_limit is not None:",
+		'   321 +                raise RuntimeError("incompatible with MegaMoE")',
+		"```",
+	].join("\n");
+
+	const uninstall = installMarkdownPatch({
+		getConfig: () => ({ ...DEFAULT_CONFIG }),
+		getPillBgAnsi: () => "",
+		getPiTheme: () => darkTheme,
+	});
+	try {
+		bumpRenderVersion();
+		const md = new Markdown(doc, 0, 0, syntaxTheme);
+		const rendered = md.render(84);
+		const plainLines = plain(rendered);
+
+		// First diff inherited typescript from `src/config.ts` context.
+		assert.ok(
+			plainLines.some((l) => l.includes("╭─ diff · typescript") && l.includes("+1 -1")),
+			`expected context-inferred typescript title:\n${plainLines.join("\n")}`,
+		);
+		// Second diff inferred python from code despite `demo.ts` in prose.
+		assert.ok(
+			plainLines.some((l) => l.includes("╭─ diff · python") && l.includes("+2")),
+			`expected code-inferred python title:\n${plainLines.join("\n")}`,
+		);
+		assert.ok(calls.some((c) => c.lang === "typescript"));
+		assert.ok(calls.some((c) => c.lang === "python"));
+
+		// Verify syntax keyword foreground (#ff7b72) AND diff row background (toolSuccessBg) coexist on added Python row.
+		const pyAddRow = rendered.find((l) => stripTerminalSequences(l).includes("raise RuntimeError"))!;
+		assert.ok(pyAddRow.includes("\x1b[48;2;15;42;36m"), "added row should have toolSuccessBg");
+		assert.ok(pyAddRow.includes("\x1b[38;2;255;123;114mraise\x1b[39m"), "added row should keep syntax keyword color");
+
+		// 4. Old-side highlight pass includes context lines alongside removed lines.
+		calls.length = 0;
+		renderDiffBox({
+			code: "/* block\n-old line\n+new line\n*/",
+			lang: "diff:typescript",
+			width: 50,
+			theme: syntaxTheme,
+			piTheme: darkTheme,
+		});
+		const oldCall = calls.find((c) => c.code.includes("old line"));
+		assert.ok(oldCall, "expected old-side highlightCode call");
+		assert.ok(oldCall.code.includes("/* block"), "old-side pass should include surrounding context lines");
+	} finally {
+		uninstall();
+	}
+});
+
