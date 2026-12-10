@@ -1465,6 +1465,286 @@ test("ScrollView resize anchor keeps scrolled-up reading position pinned when te
 	}
 });
 
+test("ScrollView widening near end does not jump to bottom when prevScrollTop exceeds new maxScrollTop", () => {
+	const config: MarkdownRenderConfig = { ...DEFAULT_CONFIG, images: "off" };
+	const uninstall = installMarkdownPatch({
+		getConfig: () => config,
+		getPillBgAnsi: () => "",
+		isFullscreen: () => true,
+	});
+
+	const paragraphs = Array.from(
+		{ length: 30 },
+		(_, idx) =>
+			`### Section ${idx + 1}\n\n` +
+			`第 ${idx + 1} 节内容：这是一段包含足够多中文字符和 English identifiers 的长段落，用于让窄窗口产生明显更多的折行高度，从而在关闭侧边栏恢复宽屏时触发旧 scrollTop 大于新 maxScrollTop 的边界条件。`,
+	);
+	const doc = [
+		...paragraphs.slice(0, 24),
+		"## Target Near End Anchor",
+		"",
+		"这一行位于整个会话靠近结尾的位置，但距离底部还有两屏左右的距离。",
+		"",
+		...paragraphs.slice(24),
+	].join("\n\n");
+
+	try {
+		bumpRenderVersion();
+		const md = new Markdown(doc, 1, 0, createTestTheme());
+		const sv = new ScrollView(md, { follow: "end", primary: true });
+		const viewportHeight = 20;
+
+		const layoutAt = (width: number): string[] => {
+			const contentWidth = sv.getContentWidth(width);
+			const lines = md.render(contentWidth);
+			sv.updateLayout(lines.length, viewportHeight, () => {});
+			return lines;
+		};
+
+		// Start wide, scroll near the end (not at bottom).
+		const wideLines = layoutAt(130);
+		const targetRowWide = wideLines.findIndex((l) =>
+			stripTerminalSequences(l).includes("Target Near End Anchor"),
+		);
+		const wideMaxScrollTop = wideLines.length - viewportHeight;
+		assert.ok(
+			targetRowWide > 0 && targetRowWide < wideMaxScrollTop - 10,
+			`expected target near end but well above bottom (target=${targetRowWide}, max=${wideMaxScrollTop})`,
+		);
+		sv.scrollTo(targetRowWide);
+		assert.equal(sv.isFollowingEnd, false);
+
+		// Narrow (open sidebar): total height grows significantly so narrow targetRow > wideMaxScrollTop.
+		const narrowLines = layoutAt(68);
+		const targetRowNarrow = narrowLines.findIndex((l) =>
+			stripTerminalSequences(l).includes("Target Near End Anchor"),
+		);
+		assert.ok(
+			targetRowNarrow >= wideMaxScrollTop,
+			`test precondition: narrow targetRow (${targetRowNarrow}) must >= wideMaxScrollTop (${wideMaxScrollTop})`,
+		);
+		assert.equal(sv.scrollTop, targetRowNarrow);
+		assert.equal(sv.isFollowingEnd, false);
+
+		// Simulate user scrolling 1 line while narrow (invalidates any resize burst so widening
+		// must anchor freshly from narrow lines, just like reading for a while before closing sidebar).
+		sv.scrollTo(targetRowNarrow + 1);
+		assert.equal(sv.isFollowingEnd, false);
+
+		// Widen back (close sidebar): original.updateLayout clamps prevScrollTop to wideMaxScrollTop
+		// and would set followingEnd=true; our anchor must NOT jump to bottom!
+		layoutAt(130);
+		assert.equal(sv.isFollowingEnd, false, "widening must not re-engage followingEnd");
+		assert.ok(
+			Math.abs(sv.scrollTop - (targetRowWide + 1)) <= 2,
+			`expected scrollTop near ${targetRowWide + 1}, got ${sv.scrollTop} (max=${wideMaxScrollTop})`,
+		);
+	} finally {
+		uninstall();
+	}
+});
+
+test("ScrollView resize anchor handles split-diff <-> unified-diff transitions near end and CJK wrap boundaries", () => {
+	const config: MarkdownRenderConfig = { ...DEFAULT_CONFIG, images: "off" };
+	const uninstall = installMarkdownPatch({
+		getConfig: () => config,
+		getPillBgAnsi: () => "",
+		isFullscreen: () => true,
+	});
+
+	// Custom component that renders a long preamble + a side-by-side split diff at wide widths
+	// and a unified wrapped diff at narrow widths (matching real pi edit/diff tool output).
+	const buildLines = (width: number): string[] => {
+		const lines: string[] = [];
+		const repeat = width < 100 ? 4 : 2;
+		for (let i = 0; i < 60; i++) {
+			for (let r = 0; r < repeat; r++) {
+				lines.push(`Preamble block ${i} line ${r}: background discussion before the diff section.`);
+			}
+		}
+		if (width >= 100) {
+			lines.push(
+				" 753 │     bf16_qkv_bytes = s_local * heads * head_dim * 2               │   753 │     bf16_qkv_bytes = s_local * heads * head_dim * 2",
+			);
+			lines.push(
+				" 754 │     assert wire_bytes[0] < bf16_qkv_bytes * 0.60                  │ ▌ 754 │     assert wire_bytes[0] == s_local * heads *",
+			);
+			lines.push(
+				"     │                                                                   │ ▌     │ recorded_record_bytes[0]",
+			);
+			lines.push(
+				"     │                                                                   │ ▌ 755 │     assert wire_bytes[0] < bf16_qkv_bytes * (0.53 if s_local >=",
+			);
+			lines.push(
+				"     │                                                                   │ ▌     │ 1000 else 0.65)",
+			);
+			lines.push(
+				" 755 │     assert latency_ms < budget_ms                                 │   756 │     assert latency_ms < budget_ms",
+			);
+		} else {
+			lines.push(" 753     bf16_qkv_bytes = s_local * heads * head_dim * 2");
+			lines.push("-754     assert wire_bytes[0] < bf16_qkv_bytes * 0.60");
+			lines.push("+754     assert wire_bytes[0] == s_local * heads *");
+			lines.push("         recorded_record_bytes[0]");
+			lines.push("+755     assert wire_bytes[0] < bf16_qkv_bytes * (0.53 if s_local >=");
+			lines.push("         1000 else 0.65)");
+			lines.push(" 756     assert latency_ms < budget_ms");
+		}
+		// Tail lines after the diff so the diff sits near the end (not at the very bottom).
+		for (let i = 0; i < 30; i++) {
+			for (let r = 0; r < (width < 100 ? 2 : 1); r++) {
+				lines.push(`Post-diff summary item ${i} detail ${r}: verifying NPU memory and wire bytes.`);
+			}
+		}
+		return lines;
+	};
+
+	const comp = {
+		render(width: number): string[] {
+			return buildLines(width);
+		},
+		invalidate() {},
+	};
+
+	try {
+		const sv = new ScrollView(comp, { follow: "end", primary: true });
+		const viewportHeight = 20;
+		const layoutAt = (width: number): string[] => {
+			const contentWidth = sv.getContentWidth(width);
+			const lines = comp.render(contentWidth);
+			sv.updateLayout(lines.length, viewportHeight, () => {});
+			return lines;
+		};
+
+		// 1. Wide (130 cols): scroll so the `754` diff row sits near the middle of the viewport.
+		const wideLines = layoutAt(130);
+		const wide754 = wideLines.findIndex((l) => l.includes("assert wire_bytes[0] < bf16_qkv_bytes * 0.60"));
+		const wideStartTop = wide754 - 6;
+		sv.scrollTo(wideStartTop);
+		assert.equal(sv.isFollowingEnd, false);
+
+		// 2. Narrow across animated steps (130 -> 115 -> 95 -> 80).
+		layoutAt(115);
+		layoutAt(95);
+		const narrowLines = layoutAt(80);
+		const narrow754 = narrowLines.findIndex((l) => l.includes("assert wire_bytes[0] < bf16_qkv_bytes * 0.60"));
+		assert.equal(sv.isFollowingEnd, false);
+		assert.ok(
+			sv.scrollTop <= narrow754 && narrow754 < sv.scrollTop + viewportHeight,
+			`narrowed viewport [${sv.scrollTop}, ${sv.scrollTop + viewportHeight}) should still contain line 754 (${narrow754})`,
+		);
+
+		// 3. Scroll directly onto the wrapped continuation row `recorded_record_bytes[0]` at narrow width
+		//    (also breaks burst so widening anchors freshly from the narrow unified diff).
+		const narrowCont = narrowLines.findIndex((l) => l.includes("recorded_record_bytes[0]"));
+		sv.scrollTo(narrowCont);
+		assert.equal(sv.isFollowingEnd, false);
+		assert.ok(
+			sv.scrollTop >= wideLines.length - viewportHeight,
+			"narrow scrollTop should exceed wide maxScrollTop to exercise the near-end clamp path",
+		);
+
+		// 4. Widen back (80 -> 105 -> 130): must anchor right back onto the split diff, NOT jump to bottom.
+		layoutAt(105);
+		layoutAt(130);
+		const wideCont = wideLines.findIndex((l) => l.includes("recorded_record_bytes[0]"));
+		assert.equal(sv.isFollowingEnd, false, "widening from unified diff to split diff must not flip followingEnd");
+		assert.ok(
+			Math.abs(sv.scrollTop - wideCont) <= 2,
+			`expected scrollTop near wide continuation row ${wideCont}, got ${sv.scrollTop} (max=${wideLines.length - viewportHeight})`,
+		);
+	} finally {
+		uninstall();
+	}
+});
+
+test("ScrollView widening across CJK wrap-boundary split and scrolled-to-top fit-all stays anchored", () => {
+	const config: MarkdownRenderConfig = { ...DEFAULT_CONFIG, images: "off" };
+	const uninstall = installMarkdownPatch({
+		getConfig: () => config,
+		getPillBgAnsi: () => "",
+		isFullscreen: () => true,
+	});
+
+	// Narrow continuation line whose text gets split across the END of wide line N and START of wide line N+1.
+	const cjkComp = {
+		render(width: number): string[] {
+			const lines: string[] = [];
+			for (let i = 0; i < 40; i++) {
+				lines.push(`前置段落第 ${i} 行用于拉开顶部偏移距离`);
+				if (width < 90) lines.push(`前置段落第 ${i} 行的窄屏折行补充文本`);
+			}
+			if (width < 90) {
+				lines.push("这是一个非常长的中文段落用来测试侧边栏打开和关闭的时候文本自动");
+				lines.push("换行与反换行导致的锚点匹配问题，我们可以仔细观察每一行在不同宽");
+				lines.push("度下是如何被切分和合并的，尤其是当视口顶部刚好停留在中间续行时");
+				lines.push("候的表现。");
+			} else {
+				lines.push("这是一个非常长的中文段落用来测试侧边栏打开和关闭的时候文本自动换行与反换行导致的锚点匹配问题，");
+				lines.push("我们可以仔细观察每一行在不同宽度下是如何被切分和合并的，尤其是当视口顶部刚好停留在中间续行时候的表现。");
+			}
+			for (let i = 0; i < 30; i++) {
+				lines.push(`尾部说明第 ${i} 行内容`);
+			}
+			return lines;
+		},
+		invalidate() {},
+	};
+
+	try {
+		const sv = new ScrollView(cjkComp, { follow: "end", primary: true });
+		const viewportHeight = 16;
+		const layoutAt = (width: number): string[] => {
+			const contentWidth = sv.getContentWidth(width);
+			const lines = cjkComp.render(contentWidth);
+			sv.updateLayout(lines.length, viewportHeight, () => {});
+			return lines;
+		};
+
+		// Start narrow and scroll directly onto the middle continuation line.
+		const narrowLines = layoutAt(70);
+		const narrowMid = narrowLines.findIndex((l) => l.startsWith("换行与反换行导致的锚点匹配问题"));
+		sv.scrollTo(narrowMid);
+		assert.equal(sv.isFollowingEnd, false);
+
+		// Widen to 120 cols: the narrow continuation line is split across two wide lines!
+		const wideLines = layoutAt(120);
+		const wideStart = wideLines.findIndex((l) => l.includes("换行与反换行导致的锚点匹配问题"));
+		assert.equal(sv.isFollowingEnd, false);
+		assert.ok(
+			Math.abs(sv.scrollTop - wideStart) <= 1,
+			`expected CJK wrap-boundary anchor near ${wideStart}, got ${sv.scrollTop}`,
+		);
+
+		// Edge case: scrolled to top (0) on a short doc that fits completely when widened -> narrowing back stays at 0.
+		const shortComp = {
+			render(width: number): string[] {
+				const count = width < 90 ? 30 : 12;
+				return Array.from({ length: count }, (_, i) => `Short line ${i} content`);
+			},
+			invalidate() {},
+		};
+		const shortSv = new ScrollView(shortComp, { follow: "end", primary: true });
+		const layoutShort = (width: number) => {
+			const cw = shortSv.getContentWidth(width);
+			const lines = shortComp.render(cw);
+			shortSv.updateLayout(lines.length, 20, () => {});
+		};
+		layoutShort(70);
+		shortSv.scrollToStart();
+		assert.equal(shortSv.scrollTop, 0);
+		assert.equal(shortSv.isFollowingEnd, false);
+		layoutShort(120); // fits completely (maxScrollTop = 0)
+		assert.equal(shortSv.scrollTop, 0);
+		assert.equal(shortSv.isFollowingEnd, false);
+		layoutShort(70); // overflows again -> must stay at 0, not jump to bottom!
+		assert.equal(shortSv.scrollTop, 0);
+		assert.equal(shortSv.isFollowingEnd, false);
+	} finally {
+		uninstall();
+	}
+});
+
 function createMockPiTheme(variant: "dark" | "light" = "dark"): DiffThemeLike {
 	const fgMap: Record<string, string> =
 		variant === "dark"
