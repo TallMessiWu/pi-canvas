@@ -102,6 +102,7 @@ interface MarkdownInternals {
 		width: number,
 		styleContext?: InlineStyleContext,
 	): string[];
+	wrapCellText?(text: string, maxWidth: number, stylePrefix?: string): string[];
 	getStylePrefix(styleFn: (text: string) => string): string;
 	applyBlockTextStyle?(text: string, styleContext?: InlineStyleContext): string;
 	getOrderedListMarker?(item: Tokens.ListItem): string | undefined;
@@ -164,6 +165,12 @@ interface PatchHandlers {
 		width: number,
 		styleContext?: InlineStyleContext,
 	): string[];
+	wrapCellText(
+		this: MarkdownInternals,
+		text: string,
+		maxWidth: number,
+		stylePrefix?: string,
+	): string[];
 	handleMouse(this: MarkdownInternals, event: TuiMouseEvent): TuiMouseEventResult | undefined;
 }
 
@@ -173,6 +180,7 @@ interface PatchSlot {
 		renderToken: MarkdownInternals["renderToken"];
 		renderInlineTokens: MarkdownInternals["renderInlineTokens"];
 		renderList: MarkdownInternals["renderList"];
+		wrapCellText?: MarkdownInternals["wrapCellText"];
 		handleMouse: MarkdownInternals["handleMouse"];
 	};
 	handlers?: PatchHandlers;
@@ -533,6 +541,16 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 		};
 	}
 
+	if (!slot.original.wrapCellText && typeof proto.wrapCellText === "function") {
+		slot.original.wrapCellText = proto.wrapCellText;
+		proto.wrapCellText = function (this: MarkdownInternals, text, maxWidth, stylePrefix) {
+			if (slot!.handlers?.wrapCellText) {
+				return slot!.handlers.wrapCellText.call(this, text, maxWidth, stylePrefix);
+			}
+			return slot!.original.wrapCellText!.call(this, text, maxWidth, stylePrefix);
+		};
+	}
+
 	const onlyTranscript = runtime.onlyTranscriptMarkdown === true;
 	const getPiTheme = runtime.getPiTheme ?? (() => activeCtx?.ui?.theme);
 	const styleMuted = runtime.styleMuted ?? defaultStyleMuted;
@@ -644,8 +662,20 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 			const isTopLevelBlock = (this[DEPTH_KEY] ?? 0) === 0 && renderTokenDepth === 0;
 			renderTokenDepth++;
 			try {
-			if (token.type === "heading" && config.richProse) {
-				return renderRichHeading(this, token as Tokens.Heading, width, nextTokenType, styleMuted);
+			if (token.type === "heading") {
+				if (config.richProse) {
+					return renderRichHeading(this, token as Tokens.Heading, width, nextTokenType, styleMuted);
+				}
+				if (config.inlineCodePills) {
+					const rawLines = slot!.original.renderToken.call(
+						this,
+						token,
+						width,
+						nextTokenType,
+						styleContext,
+					);
+					return rawLines.flatMap((line) => (line === "" ? [""] : wrapRichAnsi(line, width)));
+				}
 			}
 
 			if (
@@ -1255,6 +1285,24 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 				return slot!.original.renderList.call(this, token, depth, width, styleContext);
 			}
 			return renderRichList(this, token, depth, width, styleContext);
+		},
+
+		wrapCellText(this: MarkdownInternals, text, maxWidth, stylePrefix = ""): string[] {
+			const config = runtime.getConfig();
+			if (
+				!config.enabled ||
+				(!config.richProse && !config.inlineCodePills) ||
+				!isEligibleMarkdown(this, onlyTranscript)
+			) {
+				return slot!.original.wrapCellText!.call(this, text, maxWidth, stylePrefix);
+			}
+			const lines = wrapRichAnsi(text, Math.max(1, maxWidth));
+			return lines.map((line, index) => {
+				// Reset text styles after each non-final fragment, then restore the surrounding style
+				// before padding and borders. Background pills are already closed by wrapRichAnsi().
+				const styleReset = index < lines.length - 1 ? "\x1b[22;23;24;25;27;28;29;39m" : "";
+				return `${line}${styleReset}${stylePrefix}`;
+			});
 		},
 
 		handleMouse(this: MarkdownInternals, event: TuiMouseEvent): TuiMouseEventResult | undefined {

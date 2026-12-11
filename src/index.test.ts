@@ -47,6 +47,7 @@ import {
 import { preprocessMarkdownMath, renderEnhancedLatex } from "./math.ts";
 import { stripRedundantMermaidWarnings } from "./mermaid.ts";
 import { bumpRenderVersion, installMarkdownPatch } from "./patch.ts";
+import { wrapRichAnsi } from "./wrap.ts";
 
 function createTestTheme(): MarkdownTheme {
 	return {
@@ -2397,6 +2398,138 @@ test("implicit diff detection renders mis-tagged ```python and bare ``` diffs wh
 	} finally {
 		uninstall();
 	}
+});
+
+test("inline code pills wrapped inside table cells close backgrounds before borders and respect CJK kinsoku", () => {
+	const pillBg = "\x1b[48;2;28;32;51m";
+	const outerBg = "\x1b[48;2;214;225;241m";
+
+	// Walk SGR codes across a rendered line and ensure no background leaks into borders or EOL.
+	const assertNoBgLeak = (line: string, context: string, expectedOuterBg?: string) => {
+		let bg: string | null = null;
+		let i = 0;
+		while (i < line.length) {
+			if (line.charCodeAt(i) === 0x1b && line[i + 1] === "[") {
+				let j = i + 2;
+				while (j < line.length && (line.charCodeAt(j) < 0x40 || line.charCodeAt(j) > 0x7e)) j++;
+				if (line[j] === "m") {
+					const parts = line.slice(i + 2, j).split(";");
+					for (let k = 0; k < parts.length; k++) {
+						const code = Number.parseInt(parts[k] || "0", 10);
+						if (code === 0 || code === 49) bg = null;
+						else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) bg = String(code);
+						else if (code === 48) {
+							const step = parts[k + 1] === "2" ? 4 : 2;
+							bg = parts.slice(k, k + step + 1).join(";");
+							k += step;
+						} else if (code === 38) {
+							k += parts[k + 1] === "2" ? 4 : 2;
+						}
+					}
+				}
+				i = j + 1;
+				continue;
+			}
+			if (line[i] === "│") {
+				if (expectedOuterBg) {
+					assert.equal(bg, expectedOuterBg, `${context}: outer bg lost at │: ${JSON.stringify(line)}`);
+				} else {
+					assert.equal(bg, null, `${context}: pill bg bled across │: ${JSON.stringify(line)}`);
+				}
+			}
+			i++;
+		}
+		assert.equal(bg, null, `${context}: bg still active at EOL: ${JSON.stringify(line)}`);
+	};
+
+	const tableMd = [
+		"| PR | 状态 / 评审 | Head SHA | 主线冲突 | 新检视意见 | CI 最终状态 | 重跑情况 |",
+		"| --- | --- | --- | --- | --- | --- | --- |",
+		"| [sgl-project/sglang#44363](https://github.com/sgl-project/sglang/pull/44363) | OPEN · Ready · `APPROVED` | `1b6d9f8c`（原 `89d3b7f4`） | 无冲突（`MERGEABLE`） | 1 条评论（`/approve-ci`） | **有失败 & 进行中**：17 项成功（含 `Lint`、`PR Test (NPU)`）；`PR Test Base` 失败；`PR Test (AMD)` 排队中（含失败 job） | `PR Test Base` 无重跑权限；`PR Test (AMD)` 未结束（且 attempt 2）未重跑 |",
+		"| [sgl-project/sglang#44364](https://github.com/sgl-project/sglang/pull/44364) | OPEN · Ready · `REVIEW_REQUIRED`（新增 `@OrangeRedeng` `APPROVED`） | `6a0b5296`（原 `2db3f70c`） | 无冲突（`MERGEABLE`） | 1 条 review（`APPROVED`） | **核心全绿，AMD 排队含失败**：18 项成功（含 `PR Test Base`、`PR Test (NPU)`、`Lint`）；`PR Test (AMD)` 排队中（含失败 job） | `PR Test (AMD)` 未结束（且 attempt 2）未重跑 |",
+	].join("\n");
+
+	let cfg: MarkdownRenderConfig = { ...DEFAULT_CONFIG };
+	const uninstall = installMarkdownPatch({
+		getConfig: () => cfg,
+		getPillBgAnsi: () => pillBg,
+		isFullscreen: () => true,
+	});
+	try {
+		for (const richProse of [true, false]) {
+			cfg = { ...DEFAULT_CONFIG, richProse };
+			bumpRenderVersion();
+			for (const width of [60, 80, 100, 120, 140]) {
+				const md = new Markdown(tableMd, 1, 0, createTestTheme());
+				const lines = md.render(width);
+				for (const [idx, line] of lines.entries()) {
+					assert.ok(visibleWidth(line) <= width, `width overflow at ${width} line ${idx}`);
+					assertNoBgLeak(line, `richProse=${richProse} w=${width} line=${idx}`);
+				}
+				// Continuation line of wrapped inline code `PR Test Base` must re-open the pill bg.
+				const baseRow = lines.find((l) => stripTerminalSequences(l).includes("Base 无重"));
+				if (baseRow) {
+					assert.ok(
+						baseRow.includes("48;2;28;32;51mBase"),
+						`wrapped pill continuation should re-open pill bg: ${JSON.stringify(baseRow)}`,
+					);
+				}
+			}
+		}
+
+		// CJK kinsoku prevents orphan leading comma in table cells (`核心全绿，` instead of `\n，AMD`).
+		cfg = { ...DEFAULT_CONFIG };
+		bumpRenderVersion();
+		const plain120 = plain(new Markdown(tableMd, 1, 0, createTestTheme()).render(120)).join("\n");
+		assert.ok(
+			!plain120.includes("│ ，AMD"),
+			`comma must not be orphaned at start of table cell line:\n${plain120}`,
+		);
+
+		// Wrapped heading with inline code pills also closes pill bg when richProse is disabled.
+		cfg = { ...DEFAULT_CONFIG, richProse: false, inlineCodePills: true };
+		bumpRenderVersion();
+		const headingLines = new Markdown(
+			"### Check `PR Test Base (Ascend NPU)` status",
+			0,
+			0,
+			createTestTheme(),
+		).render(24);
+		for (const [idx, line] of headingLines.entries()) {
+			assertNoBgLeak(line, `heading richProse=false line=${idx}`);
+		}
+
+		// User message table with outer bgColor preserves outer background across borders.
+		cfg = { ...DEFAULT_CONFIG };
+		bumpRenderVersion();
+		const userTable = new Markdown(
+			"| Col A | Col B |\n| --- | --- |\n| `PR Test Base` | `PR Test (AMD)` |",
+			0,
+			0,
+			createTestTheme(),
+			{ bgColor: (t) => `${outerBg}${t}\x1b[49m` },
+		).render(28);
+		for (const [idx, line] of userTable.entries()) {
+			assertNoBgLeak(line, `userTable line=${idx}`, "48;2;214;225;241");
+		}
+	} finally {
+		uninstall();
+	}
+});
+
+test("wrapRichAnsi closes open backgrounds and strikethrough across literal newlines and avoids phantom trailing lines", () => {
+	const pillBg = "\x1b[48;2;28;32;51m";
+	// Short lines separated by literal newline with open bg/strikethrough must still close at line end.
+	const splitLines = wrapRichAnsi(`${pillBg}\x1b[9mfirst\nsecond\x1b[29m\x1b[49m`, 20);
+	assert.equal(splitLines.length, 2);
+	assert.ok(splitLines[0]!.includes("\x1b[29;49m"), `line 0 must close strike+bg: ${JSON.stringify(splitLines[0])}`);
+	assert.ok(splitLines[1]!.includes("9;48;2;28;32;51msecond"), `line 1 must reopen strike+bg: ${JSON.stringify(splitLines[1])}`);
+
+	// Trailing space inside styled span right at wrap boundary must not emit a phantom blank line.
+	const trailingSpace = wrapRichAnsi(`${pillBg}PR Test `, 7);
+	assert.equal(trailingSpace.length, 1);
+	assert.equal(stripTerminalSequences(trailingSpace[0]!), "PR Test");
+	assert.ok(trailingSpace[0]!.endsWith("\x1b[49m"));
 });
 
 

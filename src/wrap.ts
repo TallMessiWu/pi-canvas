@@ -179,6 +179,7 @@ function getLineEndReset(state: AnsiState): string {
 	if (state.hyperlink) out += state.hyperlink.close;
 	const sgr: string[] = [];
 	if (state.underline) sgr.push("24");
+	if (state.strikethrough) sgr.push("29");
 	if (state.bg) sgr.push("49");
 	if (sgr.length > 0) out += `\x1b[${sgr.join(";")}m`;
 	return out;
@@ -380,7 +381,13 @@ function breakLongToken(token: string, width: number, state: AnsiState): string[
 
 function wrapSingleLineKinsoku(line: string, width: number): string[] {
 	if (!line) return [""];
-	if (visibleWidth(line) <= width) return [line];
+	if (visibleWidth(line) <= width) {
+		if (!line.includes("\x1b")) return [line];
+		const endState = createState();
+		updateStateFromText(line, endState);
+		const reset = getLineEndReset(endState);
+		return [reset ? line + reset : line];
+	}
 
 	const tokens = tokenizeKinsoku(line);
 	const state = createState();
@@ -441,7 +448,7 @@ function wrapSingleLineKinsoku(line: string, width: number): string[] {
 		updateStateFromText(tok.text, state);
 	}
 
-	if (cur) {
+	if (cur && (curWidth > 0 || out.length === 0)) {
 		out.push(cur.trimEnd() + getLineEndReset(state));
 	}
 	return out.length > 0 ? out : [""];
