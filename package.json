@@ -1,12 +1,22 @@
 {
-  "name": "pi-canvas",
+  "name": "@tallmessiwu/pi-canvas",
   "version": "0.1.0",
-  "description": "Rich TUI rendering canvas for Pi: clean typography & CJK wrapping, inline code pills, rounded code cards with click-to-copy, GitHub-style theme-aware diffs with syntax highlighting, Mermaid diagrams, enhanced LaTeX math, Kitty/iTerm2 HiDPI inline images, GitHub callouts, recursive markdown preview cards, and ScrollView resize anchoring",
+  "description": "Render Markdown, diffs, Mermaid diagrams and LaTeX directly in Pi's terminal chat, with click-to-copy code blocks and CJK line wrapping.",
   "license": "MIT",
+  "author": "Junlin Wu",
+  "homepage": "https://github.com/TallMessiWu/pi-canvas#readme",
+  "bugs": "https://github.com/TallMessiWu/pi-canvas/issues",
+  "files": [
+    "src/**/*.ts",
+    "!src/**/*.test.ts"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "repository": {
     "type": "git",
-    "url": "https://github.com/TallMessiWu/pi-canvas.git"
+    "url": "git+https://github.com/TallMessiWu/pi-canvas.git"
   },
   "keywords": [
     "pi-package",
@@ -29,6 +39,7 @@
     "test": "node --import ./scripts/pi-test-loader.mjs --test src/index.test.ts"
   },
   "pi": {
+    "image": "https://raw.githubusercontent.com/TallMessiWu/pi-canvas/main/assets/preview.png",
     "extensions": [
       "./src/index.ts"
     ],

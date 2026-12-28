@@ -1,33 +1,34 @@
 # pi-canvas
 
-Rich TUI rendering canvas for the [Pi](https://pi.dev) coding-agent:
+I wanted to read a diff or follow a Mermaid diagram without leaving [Pi](https://pi.dev). I also wanted to see how a README would look when Pi put the whole thing inside a Markdown code block.
 
-- **Rich prose & CJK typography** — removes raw `###` / `####` heading hashes (renders clean visual heading hierarchy), replaces `- ` with depth-aware bullets (`•`, `◦`, `▪`) and task checkboxes (`☑`, `☐`), highlights inline `` `code` `` spans with a subtle theme background pill, and applies CJK kinsoku line-breaking.
-- **GitHub-style theme-aware diff rendering** — renders ```` ```diff ```` / ```` ```patch ```` / ```` ```udiff ```` (plus combined tags like ```` ```diff:python ````, pre-numbered PR anchored diffs, and unambiguous diffs inside language-tagged or bare fences) with full-width theme backgrounds (`toolSuccessBg` for `+`, `toolErrorBg` for `-`, `toolPendingBg` for `@@` hunk headers, clean canvas for unchanged context), dual/single line numbers, `+N -M` header stats, multi-layer language detection & syntax highlighting, and subtle intra-line word-diff emphasis on paired edits.
-- **Mermaid diagram rendering** — renders ```` ```mermaid ```` and dialect fences (`flowchart`, `graph`, `sequenceDiagram`, `stateDiagram`, `stateDiagram-v2`, `classDiagram`, `erDiagram`, `pie`, `mindmap`, `timeline`, `gitGraph`, `gantt`) everywhere (top-level, inside lists/blockquotes, and inside ```` ```markdown ```` preview cards), with bidirectional `LR`↔`TD` reflow when wide flowcharts exceed terminal width, clickable `raw`/`diagram`/`image` toggle, and `⧉ copy`.
-- **Inline terminal image rendering (Kitty / iTerm2)** — on terminals supporting Kitty or iTerm2 graphics (Rex, Kitty, Ghostty, WezTerm, Warp, iTerm2), automatically upgrades complex/degraded LaTeX display formulas (via `mathjax-full`) and wide/reflowed or unrenderable Mermaid diagrams (via `beautiful-mermaid` + `@resvg/resvg-js`) into crisp, theme-matched HiDPI PNG images with disk caching and worker-thread CJK rasterization. Controlled via `/canvas images auto|always|off` (default `auto`).
-- **Enhanced LaTeX / math rendering** — renders inline `$...$` / `\(...\)` (including spaced `$ x + y $`), display `$$...$$` / `\[...\]` (including mid-paragraph multi-line blocks), and fenced ```` ```math ```` / ```` ```latex ```` / ```` ```tex ```` / ```` ```katex ```` cards with `raw`/`preview` toggle and `⧉ copy`; normalizes common LaTeX macros (`\implies`, `\iff`, `\coloneqq`, `\triangleq`, `\mathbb{E}`, `\textcolor`, `\xrightarrow`, `\tag`, `\label`, `\nonumber`, `\dcases`, `\\[4pt]`, etc.) and gracefully wraps compact Unicode math when 2D layouts exceed viewport width.
-- **GitHub callouts & inline HTML** — renders `> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]` alerts with colored left bars and semantic icons, plus `<br>`, `<sup>`, `<sub>`, and `<kbd>` inline tags.
-- **Recursive ```` ```markdown ```` preview cards** — fenced `markdown` / `md` / `gfm` / `mdx` blocks render directly as formatted Markdown inside rounded preview cards (including nested syntax-highlighted code blocks, diffs, Mermaid diagrams, math formulas, and callouts inside them), with clickable `raw`/`preview` toggle and `⧉ copy` (copies exact raw Markdown source).
-- **Rounded code boxes & ScrollView resize anchor** — fenced code blocks render in rounded cards with language label, syntax highlighting, clean wrapping, and click-to-copy; terminal resizes keep scrolled-up reading position anchored cleanly.
-- **Nested fence auto-repair** — safely promotes mismatched outer ```` ```markdown ```` fences when a model embeds ```` ```python ```` / ```` ```mermaid ```` / ```` ```suggestion ```` inside a 3-backtick markdown block, preventing the rest of the reply from collapsing into a raw code block.
-- **Compatible with `pi-cc-extensions`** — chains `Markdown.prototype.handleMouse` cleanly, never touches `renderTable` or `AssistantMessageComponent.prototype.updateContent`, and protects pre-rendered Mermaid diagrams from pill background bleed and wrapping corruption.
+`pi-canvas` renders all three directly in the conversation. You can switch back to the source or copy the original code from the card.
 
-## Nesting Depth Policy
-
-`maxMarkdownDepth` controls how many nested levels of ```` ```markdown ```` blocks are expanded as preview cards (default **`1`**):
-
-- **Depth 0**: assistant reply Markdown is rendered (headings, bullets, pills, code boxes, diffs, Mermaid, math, callouts).
-- **Depth 1** *(default)*: ```` ```markdown ```` blocks inside the reply render as preview cards, and code blocks / diffs / Mermaid diagrams / math / callouts inside them also render richly.
-- **Depth 2+**: a ```` ```markdown ```` block inside another ```` ```markdown ```` block stays a regular syntax-highlighted code block at `depth=1` (since it is usually a literal documentation example), or expands recursively if you run `/canvas depth 2`. Also guarded by `minPreviewWidth` (24 cols) so narrow panes never crush nested borders.
+![Pi rendering a Python diff and a Mermaid flowchart for a cache lookup](https://raw.githubusercontent.com/TallMessiWu/pi-canvas/main/assets/preview.png)
 
 ## Install
 
+Requires Node.js 22.19 or newer and Pi.
+
 ```bash
-pi install git:github.com/TallMessiWu/pi-canvas
+pi install npm:@tallmessiwu/pi-canvas
 ```
 
-Then run `/reload` inside Pi.
+Run `/reload` in Pi. Then try asking:
+
+> Show me a Python diff that fixes a cache lookup where 0 is a valid result. Draw the lookup as a Mermaid flowchart.
+
+Click **raw** to inspect the diagram source, or **copy** to copy it. Run `/canvas off` to compare the same reply with Pi's default rendering.
+
+## What changes
+
+- **Markdown.** Headings, lists, checkboxes, inline code and GitHub callouts render in place. Line wrapping accounts for CJK punctuation. Resizing the terminal keeps your reading position when you scroll back.
+- **Code and diffs.** Code blocks get a language label and a copy button. Diffs highlight added and removed lines, show line numbers when available, and emphasize changes within a line.
+- **Mermaid.** Wide flowcharts can switch direction to fit the terminal. You can switch between the diagram and its source.
+- **Math.** Inline and display LaTeX work in prose as well as fenced math blocks. In terminals with Kitty or iTerm2 graphics support, Pi can show complex formulas and diagrams as PNGs. Use `/canvas images off` for text only.
+- **Nested Markdown.** If Pi writes a README inside a fenced Markdown block, you see the formatted README, including its code blocks, diagrams and diffs. **Copy** still gives you the Markdown source.
+
+By default, one level of fenced Markdown expands. A second Markdown fence inside the first stays literal, which is handy when the README itself explains Markdown. Set `/canvas depth 2` to expand both, or `/canvas depth 0` to keep all Markdown fences literal. Normal replies still render at depth 0. Narrow cards stop expanding below the minimum preview width (24 columns by default).
 
 ## Commands
 
@@ -48,3 +49,11 @@ Then run `/reload` inside Pi.
 | `/canvas reset` | Reset settings to defaults |
 
 Configuration is stored in `~/.pi/agent/pi-canvas.json` (automatically reads legacy `~/.pi/agent/pi-markdown-render.json` if present).
+
+## Compatibility
+
+You can use this alongside `pi-cc-extensions`. The extension leaves table rendering alone and forwards mouse events so table copying still works.
+
+## License
+
+[MIT](https://github.com/TallMessiWu/pi-canvas/blob/main/LICENSE)
