@@ -1419,6 +1419,7 @@ test("fullscreen pins the visible code header and copies only its block across c
 		const view = new ScrollView(doc, { primary: true });
 		const width = 64;
 		const tui = Object.create(TuiAltScreen.prototype);
+		tui.hasOverlay = () => false;
 		let frame = renderLayoutFrame(view, width, 5, () => {});
 		const lines = doc.render(view.getContentWidth(width));
 		const header = lines.findLastIndex((l) => l.includes("python"));
@@ -1426,7 +1427,7 @@ test("fullscreen pins the visible code header and copies only its block across c
 		const paint = (row: number) => {
 			view.scrollTo(row);
 			frame = renderLayoutFrame(view, width, 5, () => {}, frame.renderCache);
-			return tui.applySearchHighlights(frame.lines, frame)[0] as string;
+			return tui.applySelection(frame.lines, frame)[0] as string;
 		};
 		assert.match(paint(header), /python/);
 		const top = header + 12;
@@ -1434,10 +1435,21 @@ test("fullscreen pins the visible code header and copies only its block across c
 		assert.match(pinned, /python/);
 		assert.match(frame.lines[0], /print\(11\)/);
 		const x = visibleWidth(pinned.slice(0, pinned.indexOf("⧉ copy")));
-		const mouse = (type: string) => doc.handleMouse({ type, x, y: top, width: view.getContentWidth(width), button: "left" } as TuiMouseEvent);
+		const mouse = (type: string, y = top) => doc.handleMouse({
+			type, x, y, width: view.getContentWidth(width), button: "left",
+		} as TuiMouseEvent);
 		assert.ok(mouse("press"));
 		mouse("release");
-		mouse("click");
+
+		// pi-cc-extensions paints its sticky user prompt after search highlights.
+		const prompt = "user prompt [click to jump]";
+		const screen = tui.applySelection([prompt, ...frame.lines.slice(1)], frame);
+		assert.equal(screen[0], prompt);
+		assert.match(screen[1], /python/);
+		assert.equal(mouse("press"), undefined);
+		assert.ok(mouse("press", top + 1));
+		mouse("release", top + 1);
+		mouse("click", top + 1);
 		await Promise.resolve();
 		assert.deepEqual(copied, [code]);
 		assert.doesNotMatch(paint(header + 31), /python/);
