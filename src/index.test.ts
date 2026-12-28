@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+	Container,
 	getCellDimensions,
 	Markdown,
+	TuiAltScreen,
 	resetCapabilitiesCache,
 	ScrollView,
 	setCapabilities,
@@ -1392,6 +1394,57 @@ test("math and mermaid image cell dimensions are DPI-invariant across 1x logical
 	} finally {
 		setCellDimensions(prevCell);
 		resetCapabilitiesCache();
+	}
+});
+
+test("fullscreen pins the visible code header and copies only its block across cached scrolls", async () => {
+	const { renderLayoutFrame } = await import(new URL("./layout.js", import.meta.resolve("@earendil-works/pi-tui")).href);
+	const copied: string[] = [];
+	const uninstall = installMarkdownPatch({
+		getConfig: () => DEFAULT_CONFIG,
+		getPillBgAnsi: () => "",
+		isFullscreen: () => true,
+		copy: async (code) => { copied.push(code); },
+		feedbackMs: 10,
+	});
+	try {
+		const code = Array.from({ length: 30 }, (_, i) => `print(${i})`).join("\n");
+		const first = new Markdown("```python\nprint('first')\n```", 1, 0, createTestTheme());
+		const md = new Markdown(`\`\`\`\`markdown\n\`\`\`python\n${code}\n\`\`\`\n\`\`\`\`\n\nnext message\n\nmore\n\nend`, 1, 0, createTestTheme());
+		const doc = new Container();
+		const messages = new Container();
+		doc.addChild(messages);
+		messages.addChild(first);
+		messages.addChild(md);
+		const view = new ScrollView(doc, { primary: true });
+		const width = 64;
+		const tui = Object.create(TuiAltScreen.prototype);
+		let frame = renderLayoutFrame(view, width, 5, () => {});
+		const lines = doc.render(view.getContentWidth(width));
+		const header = lines.findLastIndex((l) => l.includes("python"));
+		assert.ok(header > 0);
+		const paint = (row: number) => {
+			view.scrollTo(row);
+			frame = renderLayoutFrame(view, width, 5, () => {}, frame.renderCache);
+			return tui.applySearchHighlights(frame.lines, frame)[0] as string;
+		};
+		assert.match(paint(header), /python/);
+		const top = header + 12;
+		const pinned = paint(top);
+		assert.match(pinned, /python/);
+		assert.match(frame.lines[0], /print\(11\)/);
+		const x = visibleWidth(pinned.slice(0, pinned.indexOf("⧉ copy")));
+		const mouse = (type: string) => doc.handleMouse({ type, x, y: top, width: view.getContentWidth(width), button: "left" } as TuiMouseEvent);
+		assert.ok(mouse("press"));
+		mouse("release");
+		mouse("click");
+		await Promise.resolve();
+		assert.deepEqual(copied, [code]);
+		assert.doesNotMatch(paint(header + 31), /python/);
+		assert.equal(mouse("press"), undefined);
+		assert.match(paint(lines.findIndex((l) => l.includes("next message"))), /next message/);
+	} finally {
+		uninstall();
 	}
 });
 

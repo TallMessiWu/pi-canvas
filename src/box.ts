@@ -18,6 +18,7 @@ export interface BoxButton {
 
 export interface Hit {
 	row: number;
+	bottom?: number;
 	start: number;
 	end: number;
 	blockId: number;
@@ -25,10 +26,10 @@ export interface Hit {
 }
 
 const MARKER_PREFIX = "\x1b_pi:mdr:";
-const MARKER_RE = /\x1b_pi:mdr:(\d+):(copy|toggle):(\d+)\x07/g;
+const MARKER_RE = /\x1b_pi:mdr:(\d+):(copy|toggle):(\d+)(?::(\d+))?\x07/g;
 
-export function encodeButtonMarker(blockId: number, action: ButtonAction, visibleLen: number): string {
-	return `${MARKER_PREFIX}${blockId}:${action}:${visibleLen}\x07`;
+export function encodeButtonMarker(blockId: number, action: ButtonAction, visibleLen: number, height?: number): string {
+	return `${MARKER_PREFIX}${blockId}:${action}:${visibleLen}${height ? `:${height}` : ""}\x07`;
 }
 
 export function stripMarkers(rawLines: string[]): { lines: string[]; hits: Hit[] } {
@@ -54,7 +55,8 @@ export function stripMarkers(rawLines: string[]): { lines: string[]; hits: Hit[]
 			const action = match[2] as ButtonAction;
 			const len = Number.parseInt(match[3]!, 10);
 			if (Number.isFinite(blockId) && Number.isFinite(len) && len > 0) {
-				hits.push({ row, start, end: start + len, blockId, action });
+				const bottom = match[4] ? row + Number(match[4]) - 1 : undefined;
+				hits.push({ row, bottom, start, end: start + len, blockId, action });
 			}
 			lastIndex = match.index + match[0].length;
 		}
@@ -85,6 +87,7 @@ function buildTopBorder(
 	border: (text: string) => string,
 	styleTitle: (text: string) => string,
 	titleSuffix?: TitleSuffix,
+	height?: number,
 ): string {
 	// Outer corners take 2 columns: "╭" + inner + "╮".
 	const innerSpan = Math.max(2, width - 2);
@@ -97,7 +100,7 @@ function buildTopBorder(
 		let totalBtnWidth = 0;
 		for (const btn of buttons) {
 			const w = visibleWidth(btn.label);
-			parts.push(`${encodeButtonMarker(btn.blockId, btn.action, w)}${btn.styled}`);
+			parts.push(`${encodeButtonMarker(btn.blockId, btn.action, w, height)}${btn.styled}`);
 			totalBtnWidth += w;
 		}
 		const gapCount = buttons.length - 1;
@@ -201,7 +204,7 @@ export function renderFrame(options: FrameOptions): string[] | undefined {
 	if (innerWidth < 4) return undefined;
 
 	const lines: string[] = [];
-	lines.push(buildTopBorder(width, title, buttons, border, styleTitle, titleSuffix));
+	lines.push(""); // Fill the header once wrapping determines the frame height.
 
 	if (padVertical) {
 		lines.push(padInteriorLine("", innerWidth, border, preserveOuterBg, undefined, outerBgAnsi));
@@ -230,6 +233,7 @@ export function renderFrame(options: FrameOptions): string[] | undefined {
 	}
 
 	lines.push(border(`╰${"─".repeat(Math.max(0, width - 2))}╯`));
+	lines[0] = buildTopBorder(width, title, buttons, border, styleTitle, titleSuffix, lines.length);
 	return lines;
 }
 

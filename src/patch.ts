@@ -52,6 +52,7 @@ import {
 	renderMermaidDiagram,
 } from "./mermaid.ts";
 import { installScrollResizeAnchor } from "./scroll-anchor.ts";
+import { installStickyHeader } from "./sticky-header.ts";
 import { wrapRichAnsi } from "./wrap.ts";
 
 const SLOT_KEY = Symbol.for("pi.canvas.slot.v1");
@@ -1317,8 +1318,10 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 					state.pressed = undefined;
 				}
 
-				const hit = state.out?.hits.find(
-					(h) => h.row === event.y && event.x >= h.start && event.x < h.end,
+				const hits = state.out?.hits;
+				const row = hits ? sticky.hitRow(hits, event.y) : event.y;
+				const hit = hits?.find(
+					(h) => h.row === row && event.x >= h.start && event.x < h.end,
 				);
 
 				// Fullscreen TUI only synthesizes a click on release after press is captured.
@@ -1386,9 +1389,13 @@ export function installMarkdownPatch(runtime: PatchRuntime): () => void {
 
 	slot.handlers = handlers;
 	nextRenderVersion();
+	const sticky = installStickyHeader((component) =>
+		runtime.getConfig().enabled ? (component as MarkdownInternals)[STATE_KEY]?.out?.hits : undefined,
+	);
 	const uninstallScrollAnchor = installScrollResizeAnchor(() => runtime.getConfig().enabled);
 
 	return () => {
+		sticky.uninstall();
 		uninstallScrollAnchor();
 		if (slot && slot.handlers === handlers) {
 			slot.handlers = undefined;
