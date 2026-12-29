@@ -1443,7 +1443,20 @@ test("fullscreen pins the visible code header and copies only its block across c
 
 		// pi-cc-extensions paints its sticky user prompt after search highlights.
 		const prompt = "user prompt [click to jump]";
-		const screen = tui.applySelection([prompt, ...frame.lines.slice(1)], frame);
+		const withPrompt = [prompt, ...frame.lines.slice(1)];
+		tui.terminal = { columns: width };
+		const point = (row: number, col: number) => ({ scrollView: view, row, col });
+		tui.selectionAnchor = point(top + 1, 3);
+		tui.selectionFocus = point(top + 1, 10);
+		assert.doesNotMatch(tui.applySelection(withPrompt, frame)[1], /python/);
+		assert.equal(mouse("press", top + 1), undefined);
+
+		// A selection elsewhere, or a click with no selected text, must not hide copy.
+		tui.selectionAnchor = point(top + 3, 3);
+		tui.selectionFocus = point(top + 3, 10);
+		assert.match(tui.applySelection(withPrompt, frame)[1], /python/);
+		tui.selectionFocus = tui.selectionAnchor;
+		const screen = tui.applySelection(withPrompt, frame);
 		assert.equal(screen[0], prompt);
 		assert.match(screen[1], /python/);
 		assert.equal(mouse("press"), undefined);

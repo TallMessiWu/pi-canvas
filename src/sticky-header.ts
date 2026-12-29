@@ -17,7 +17,6 @@ interface Frame {
 }
 interface Screen {
 	activeSearch?: unknown;
-	selectionAnchor?: unknown;
 	hasOverlay(): boolean;
 	applySelection(lines: string[], layout?: Frame): string[];
 }
@@ -61,7 +60,7 @@ export function installStickyHeader(getHits: (component: object) => Hit[] | unde
 	function paint(this: Screen, lines: string[], frame?: Frame): string[] {
 		pinned = undefined;
 		const screen = original.call(this, lines, frame);
-		if (!frame?.root || this.activeSearch || this.selectionAnchor || this.hasOverlay()) return screen;
+		if (!frame?.root || this.activeSearch || this.hasOverlay()) return screen;
 		const view = frame.primaryScrollView;
 		if (!view?.scrollTop) return screen;
 		const box = findView(frame.root, view);
@@ -74,6 +73,9 @@ export function installStickyHeader(getHits: (component: object) => Hit[] | unde
 		if (box.rect.height - offset < 2) return screen;
 		const y = top + offset;
 		const contentRow = view.scrollTop + offset;
+		// Pi keeps a selection anchor after a plain click. Only step aside when
+		// applySelection actually highlighted the row we would paint over.
+		if (screen[y] !== lines[y]) return screen;
 		const line = screen[y];
 		if (x !== 0 || width !== frame.width || !line || /\x1b(?:_G|\]1337;File=)/.test(line)) return screen;
 		const document = box.children[0];
