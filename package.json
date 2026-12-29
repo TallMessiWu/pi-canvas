@@ -1,6 +1,6 @@
 {
   "name": "@tallmessiwu/pi-canvas",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Render Markdown, diffs, Mermaid diagrams and LaTeX directly in Pi's terminal chat, with click-to-copy code blocks and CJK line wrapping.",
   "license": "MIT",
   "author": "Junlin Wu",
